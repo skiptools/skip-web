@@ -104,6 +104,21 @@ let config = WebEngineConfiguration(
 
 `messageHandlers` is still accepted for source compatibility, but it is deprecated. Prefer `scriptMessageHandlerNames` plus `scriptMessageDelegate` for new code.
 
+For Android renderer-exit diagnostics, set an observer on the configuration:
+
+```swift
+config.androidRendererExitObserver = { didCrash, priorityAtExit in
+    // Record diagnostics while the app process is still alive.
+}
+```
+
+The observer runs on the UI thread before the existing Android recovery delegates.
+`didCrash` distinguishes a renderer crash from a system kill; priority is Android's
+raw value: 0 (waived), 1 (bound), or 2 (important). Popup configurations inherit the
+observer. It does not handle the exit or change the native callback's return value.
+The affected WebView remains unusable, and unhandled exits can still terminate the
+app. Apple platforms do not invoke this Android-only observation.
+
 `WebViewState.url` is the preferred typed URL state. `pageURL` is still present for source compatibility, but is deprecated:
 
 ```swift
