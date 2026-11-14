@@ -5864,7 +5864,7 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
     /// Optional main-frame presentation policy, called on the UI thread before navigation.
     /// Desktop uses a Safari identity on iOS and the installed Chromium major on Android.
     /// Returning false restores mobile settings and customUserAgent when supplied; otherwise
-    /// Android uses a mobile Chrome identity and iOS uses its platform default.
+    /// both platforms use their default WebView identity. Android restores its original metadata.
     public var desktopWebsiteForURL: ((URL) -> Bool)?
     public var profile: WebProfile
     public var userScripts: [WebViewUserScript]

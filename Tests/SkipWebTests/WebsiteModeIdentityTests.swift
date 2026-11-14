@@ -5,7 +5,6 @@ import Foundation
 #if SKIP
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
-import androidx.webkit.UserAgentMetadata
 #endif
 
 #if SKIP || os(iOS)
@@ -32,39 +31,31 @@ final class WebsiteModeIdentityTests: XCTestCase {
     */
 
     @MainActor
-    func testMobileIdentityUsesInstalledVersionWithoutWebViewMarkers() {
+    func testDesktopIdentityUsesInstalledChromiumMajor() {
         let defaultAgent = "Mozilla/5.0 (Linux; Android 16; SM-S721U Build/example; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/153.0.8010.36 Mobile Safari/537.36"
         let major = WebWebsiteModeController.chromiumMajor(defaultAgent: defaultAgent, providerVersion: "152.0.0.0")
         XCTAssertEqual(major, "153")
-        XCTAssertEqual(WebWebsiteModeController.chromeMobileAgent(major: major!, androidVersion: "16", model: "SM-S721U"),
-            "Mozilla/5.0 (Linux; Android 16; SM-S721U) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36")
+        XCTAssertEqual(WebWebsiteModeController.chromeDesktopAgent(major: major!),
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36")
         XCTAssertEqual(WebWebsiteModeController.chromiumMajor(defaultAgent: "unknown", providerVersion: "154.1.2.3"), "154")
         XCTAssertNil(WebWebsiteModeController.chromiumMajor(defaultAgent: "unknown", providerVersion: nil))
     }
 
     #if SKIP
+    // SKIP INSERT: @androidx.test.annotation.UiThreadTest
     @MainActor
-    func testMobileHintsReplaceWebViewBrandAndPreserveHardware() {
-        let webViewBrand = UserAgentMetadata.BrandVersion.Builder().setBrand("Android WebView")
-            .setMajorVersion("153").setFullVersion("153.0.8010.36").build()
-        let base = UserAgentMetadata.Builder()
-            .setBrandVersionList(java.util.Collections.singletonList(webViewBrand))
-            .setPlatform("Android").setPlatformVersion("16.0.0").setModel("SM-S721U")
-            .setArchitecture("arm").setBitness(64).setMobile(true).setWow64(false)
-            .setFullVersion("153.0.8010.36").build()
-        let metadata = WebWebsiteModeController.chromeMobileMetadata(base: base,
-            major: "153", androidVersion: "16", model: "SM-S721U")
-        XCTAssertEqual(metadata.platform, "Android")
-        XCTAssertEqual(metadata.platformVersion, "16")
-        XCTAssertEqual(metadata.model, "SM-S721U")
-        XCTAssertTrue(metadata.isMobile)
-        XCTAssertEqual(metadata.architecture, "arm")
-        XCTAssertEqual(metadata.bitness, 64)
-        XCTAssertEqual(metadata.fullVersion, "153.0.0.0")
-        XCTAssertEqual(metadata.brandVersionList.size, 2)
-        XCTAssertEqual(metadata.brandVersionList.get(0).brand, "Chromium")
-        XCTAssertEqual(metadata.brandVersionList.get(1).brand, "Google Chrome")
-        XCTAssertEqual(metadata.brandVersionList.get(1).fullVersion, "153.0.0.0")
+    func testAbsentWebsitePolicyLeavesIdentityUntouched() {
+        let id = "no-policy-\(UUID().uuidString)"
+        let configuration = WebEngineConfiguration(customUserAgent: "CustomAgent")
+        let engine = WebView.preparePersistentEngine(id: id, configuration: configuration)
+        defer { WebView.removePersistentWebView(id: id) }
+        let settings = engine.webView.settings
+        let wideViewport = settings.useWideViewPort
+        let overview = settings.loadWithOverviewMode
+        XCTAssertFalse(WebWebsiteModeController().apply(url: URL(string: "https://desktop.example")!, engine: engine))
+        XCTAssertEqual(settings.userAgentString, "CustomAgent")
+        XCTAssertEqual(settings.useWideViewPort, wideViewport)
+        XCTAssertEqual(settings.loadWithOverviewMode, overview)
     }
 
     // SKIP INSERT: @androidx.test.annotation.UiThreadTest
@@ -81,31 +72,27 @@ final class WebsiteModeIdentityTests: XCTestCase {
         let controller = WebWebsiteModeController()
         let mobileURL = URL(string: "https://mobile.example")!
         let desktopURL = URL(string: "https://desktop.example")!
-        let major = WebWebsiteModeController.chromiumMajor(
-            defaultAgent: android.webkit.WebSettings.getDefaultUserAgent(engine.webView.context),
-            providerVersion: android.webkit.WebView.getCurrentWebViewPackage()?.versionName)!
-        let expected = WebWebsiteModeController.chromeMobileAgent(major: major,
-            androidVersion: android.os.Build.VERSION.RELEASE, model: android.os.Build.MODEL)
+        let expected = android.webkit.WebSettings.getDefaultUserAgent(engine.webView.context)
+        let originalMetadata = WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)
+            ? WebSettingsCompat.getUserAgentMetadata(settings) : nil
         XCTAssertFalse(controller.apply(url: mobileURL, engine: engine))
         XCTAssertEqual(settings.userAgentString, expected)
+        if let originalMetadata {
+            XCTAssertEqual(WebSettingsCompat.getUserAgentMetadata(settings), originalMetadata)
+        }
         XCTAssertTrue(controller.apply(url: desktopURL, engine: engine))
         XCTAssertTrue(settings.userAgentString.contains("X11; Linux x86_64"))
+        if originalMetadata != nil {
+            let metadata = WebSettingsCompat.getUserAgentMetadata(settings)
+            XCTAssertEqual(metadata.platform, "Linux")
+            XCTAssertFalse(metadata.isMobile)
+        }
         XCTAssertFalse(controller.apply(url: mobileURL, engine: engine))
         XCTAssertEqual(settings.userAgentString, expected)
         XCTAssertEqual(settings.useWideViewPort, wideViewport)
         XCTAssertEqual(settings.loadWithOverviewMode, overview)
-        if WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA) {
-            let metadata = WebSettingsCompat.getUserAgentMetadata(settings)
-            XCTAssertEqual(metadata.platform, "Android")
-            XCTAssertEqual(metadata.platformVersion, android.os.Build.VERSION.RELEASE)
-            XCTAssertEqual(metadata.model, android.os.Build.MODEL)
-            XCTAssertTrue(metadata.isMobile)
-            XCTAssertEqual(metadata.fullVersion, "\(major).0.0.0")
-            let brands = metadata.brandVersionList
-            XCTAssertEqual(brands.size, 2)
-            XCTAssertEqual(brands.get(0).brand, "Chromium")
-            XCTAssertEqual(brands.get(1).brand, "Google Chrome")
-            XCTAssertEqual(brands.get(1).majorVersion, major)
+        if let originalMetadata {
+            XCTAssertEqual(WebSettingsCompat.getUserAgentMetadata(settings), originalMetadata)
         }
     }
 
