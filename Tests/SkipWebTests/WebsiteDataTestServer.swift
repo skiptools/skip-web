@@ -110,6 +110,9 @@ final class WebsiteDataTestServer: @unchecked Sendable {
         let count = (counts[path] ?? 0) + 1
         counts[path] = count
         lock.unlock()
+        if path == "/redirect" {
+            return "HTTP/1.1 302 Found\r\nLocation: /fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
         let body: String
         let mime: String
         let cacheControl: String
@@ -117,6 +120,13 @@ final class WebsiteDataTestServer: @unchecked Sendable {
             body = String(count)
             mime = "text/plain"
             cacheControl = "public, max-age=3600"
+        } else if path == "/image-link" {
+            body = """
+            <meta name="viewport" content="width=device-width"><style>*{margin:0}img{width:100vw;height:100vh}</style>
+            <a href="/watch"><img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="></a>
+            """
+            mime = "text/html"
+            cacheControl = "no-store"
         } else if path == "/worker.js" {
             body = "self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));"
             mime = "text/javascript"

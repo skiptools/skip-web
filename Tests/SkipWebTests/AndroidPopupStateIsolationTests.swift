@@ -112,6 +112,60 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
     }
 
     @Test
+    fun testOrdinaryLoadCanBeCancelledBeforeAndroidDispatch() {
+        composeRule.runOnIdle {
+            val config = WebEngineConfiguration()
+            val origins = mutableListOf<WebMainFrameNavigationOrigin>()
+            config.mainFrameNavigationPolicy = { _, _, origin ->
+                origins.add(origin)
+                WebMainFrameNavigationPolicy.cancel
+            }
+            val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+            val view = object: android.webkit.WebView(context) {
+                override fun loadUrl(url: String) {
+                    org.junit.Assert.fail("A cancelled load reached WebView.loadUrl")
+                }
+            }
+            val engine = WebEngine(configuration = config, webView = view)
+            try {
+                kotlinx.coroutines.runBlocking {
+                    try {
+                        engine.load(url = skip.foundation.URL(string = "https://example.test/page")!!)
+                        org.junit.Assert.fail("Expected load cancellation")
+                    } catch (_: skip.lib.CancellationError) {}
+                }
+                org.junit.Assert.assertEquals(listOf(WebMainFrameNavigationOrigin.page), origins)
+                org.junit.Assert.assertFalse(engine.hasPendingURLLoad)
+            } finally {
+                view.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun testExplicitDocumentDecisionPrecedesBothAndroidBlockers() {
+        composeRule.runOnIdle {
+            val blocker = WebContentBlockerTests.StaticContentBlockingProvider(decision = AndroidRequestBlockDecision.block)
+            val popup = PopupFixture(WebContentBlockerConfiguration(androidMode = AndroidContentBlockingMode.custom(blocker)))
+            try {
+                val client = popup.childView.webViewClient
+                val request = Request("https://example.test/blocked")
+                var allowed = true
+                popup.childEngine.configuration.mainFrameNavigationPolicy = { _, _, _ ->
+                    if (allowed) WebMainFrameNavigationPolicy.allowUserNavigation else WebMainFrameNavigationPolicy.performDefaultHandling
+                }
+                org.junit.Assert.assertFalse(client.shouldOverrideUrlLoading(popup.childView, request))
+                org.junit.Assert.assertNull(client.shouldInterceptRequest(popup.childView, request))
+                org.junit.Assert.assertTrue(popup.policyURLs.isEmpty())
+                allowed = false
+                org.junit.Assert.assertTrue(client.shouldOverrideUrlLoading(popup.childView, request))
+            } finally {
+                popup.close()
+            }
+        }
+    }
+
+    @Test
     fun testDetachedContentRuleBlockRespectsChildDelegateResponse() {
         composeRule.runOnIdle {
             val target = "https://example.test/ad"

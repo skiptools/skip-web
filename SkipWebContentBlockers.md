@@ -214,9 +214,14 @@ Android also evaluates HTTP(S) main-frame navigations through the configured
 the currently displayed page in `mainDocumentURL`, allowing a provider to distinguish the source
 page from the requested destination. Non-HTTP(S) schemes bypass this content-rule check.
 
+When the [main-frame navigation policy](README.md#main-frame-navigation-policy) returns
+`.allow` or `.allowUserNavigation`, the provider skips the main-document request for that
+exact URL. Iframes and subresources still go through the provider, even at the same URL.
+A policy decision of `.cancel` stops the navigation before the provider runs.
+
 Before a new popup has loaded a page, its current URL may be missing or empty. SkipWeb passes
 `mainDocumentURL: nil` in either case, avoiding an empty URL that cannot be converted to native
-Swift. The destination still goes through the provider's normal allow/block decision.
+Swift. With default navigation handling, the provider decides whether to allow that destination.
 
 When the provider returns `.block`, SkipWeb cancels the navigation before the destination document
 loads. A `WebView` can observe that cancellation through the Android-only
@@ -378,6 +383,23 @@ Whitelist opt-out is enforced inside `SkipWeb`'s Android controller. If the curr
 - `iOSPrepareContentBlockers()` lets apps prewarm iOS rule-list compilation without touching WebKit types directly.
 - `contentBlockerSetupErrors` is populated after `iOSPrepareContentBlockers()`, after `makeWebViewConfiguration()`, and after `awaitContentBlockerSetup()`.
 - When you create a `WebEngine` with an already-constructed `WKWebView`, SkipWeb installs configured content blockers into that supplied web view as well.
+
+### Main-document exceptions
+
+When the [main-frame navigation policy](README.md#main-frame-navigation-policy) returns
+`.allow` or `.allowUserNavigation`, SkipWeb temporarily uses a version of its installed rule
+lists that exempts the main document from `block` actions. Child documents, subresources,
+and cosmetic actions keep their original rules. When multiple managed web views share a
+`WKUserContentController`, SkipWeb keeps the ordinary lists installed so an exception in one
+view cannot weaken filtering in another.
+
+On iOS 18.6 and later, SkipWeb can preserve iframe blocking with the `child-document`
+resource type in the same rule. Earlier versions can require a separate child-frame rule.
+For a large list, the extra rules can exceed [WebKit’s rule-count limit](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/contentextensions/ContentExtensionParser.cpp).
+If WebKit cannot compile the exception, the ordinary rule lists stay active.
+
+For decisions made after WebKit has already sent the request, see the
+[response-time tradeoffs](README.md#implementation-tradeoffs).
 
 ### Whitelist Injection
 
