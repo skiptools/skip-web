@@ -348,48 +348,57 @@ Navigation APIs:
 
 ### Main-frame navigation policy
 
-On iOS and Android, set `WebEngineConfiguration.mainFrameNavigationPolicy` to decide which HTTP or HTTPS documents may open in the current tab. The closure runs synchronously on the UI thread and receives the engine, the destination URL, and the navigation origin. Leaving it `nil` keeps normal navigation handling. Popup creation goes through the [window delegate](SkipWebUIDelegate.md).
+Set `WebEngineConfiguration.navigationDelegate` to decide which HTTP or HTTPS documents may open in the current tab. SkipWeb calls the delegate synchronously on the main actor. Each decision describes the destination and its origin. Read `engine.committedNavigationURL` for the last observed main-document commit, or `nil` before the first commit. Use `engine.engineIdentity` to identify the tab across native bridge projections.
 
-For example, this reader gives user-selected documentation pages a document-blocking exception. It checks the host again on each reported redirect.
+For example, a reader can grant a document-blocking exception to a user who opens a documentation link. The reader checks the destination again on each reported redirect.
 
 ```swift
 @MainActor
-func documentationReader(navigator: WebViewNavigator) -> WebView {
-    let config = WebEngineConfiguration()
-    config.mainFrameNavigationPolicy = { _, destination, origin in
-        guard destination.host == "docs.example.org" else { return .performDefaultHandling }
-        switch origin {
-        case .hostCommand, .confirmedLink, .redirectOfUserNavigation:
-            return .allowUserNavigation
-        case .page:
-            return .performDefaultHandling
-        }
+final class ReaderNavigationDelegate: SkipWebNavigationDelegate {
+    func webEngine(_ engine: WebEngine, decidePolicyFor action: SkipWebNavigationAction) -> SkipWebNavigationActionPolicy {
+        decision(for: action.url, origin: action.origin)
     }
-    return WebView(configuration: config, navigator: navigator)
+
+    func webEngine(_ engine: WebEngine, decidePolicyFor response: SkipWebNavigationResponse) -> SkipWebNavigationActionPolicy {
+        decision(for: response.url, origin: response.origin)
+    }
+
+    private func decision(for url: URL, origin: WebMainFrameNavigationOrigin) -> SkipWebNavigationActionPolicy {
+        if url.host == "docs.example.org", origin != .page {
+            return .allowWithMainDocumentException
+        }
+        return .allow
+    }
 }
+
+let config = WebEngineConfiguration(navigationDelegate: ReaderNavigationDelegate())
 ```
+
+| Which navigations reach the delegate? | Apple WebKit | Android WebView |
+| --- | --- | --- |
+| Same-tab HTTP(S) main-frame action | Loads, links, page navigations, history, reloads and form submissions that WebKit presents for a decision. The **target** determines whether a link in a child frame qualifies. | SkipWeb checks host loads, reloads and history commands. It checks links, page navigations and redirects that WebView reports to `shouldOverrideUrlLoading`. Android omits page-initiated POSTs. |
+| Destination first identified at response time | The response overload decides a destination that WebKit could not identify at action time, including a final redirect. The server may already have received the request. A cancellation prevents commit. On iOS 27+ the action can carry the navigation identity. | Android supplies action decisions only. |
+| Subframe targets, subresources and non-HTTP(S) URLs | Outside both overloads. | Outside both overloads. |
+
+New windows use the [window delegate](SkipWebUIDelegate.md). A detached popup can have its own navigation delegate. A mirrored child uses legacy forwarding until assigned a delegate for its own decisions. Mounting the view binds decisions to its current owner. [WebKit navigation identity](https://developer.apple.com/documentation/webkit/wknavigationaction/mainframenavigation) · [Android navigation callback](https://developer.android.com/reference/android/webkit/WebViewClient#shouldOverrideUrlLoading(android.webkit.WebView,%20android.webkit.WebResourceRequest))
 
 | `WebMainFrameNavigationOrigin` | What the engine observed |
 | --- | --- |
-| `.page` | No verified user action for this destination. This includes an ordinary `load(url:)`, a scripted navigation, and a click the engine could not verify. |
+| `.page` | No verified user action for this destination. Includes an automatic `load(url:)`, a script, and a click the engine could not verify. |
 | `.hostCommand` | The destination matches `loadUserSelectedURL(_:)` or a host-issued reload or history command. |
-| `.confirmedLink` | A trusted primary click without modifier keys followed an anchor to the requested URL in this tab’s main frame. Android falls back to `.page` when its WebView provider cannot run the verification script in an isolated world. |
-| `.redirectOfUserNavigation` | The engine recognized a server redirect in a navigation for which the policy returned `.allowUserNavigation`. |
+| `.confirmedLink` | A trusted, unmodified primary click followed an anchor to this exact address in the main frame. Android reports `.page` when the provider lacks isolated-world verification. |
+| `.redirectOfUserNavigation` | A recognized server redirect in a verified user navigation the delegate allowed. Each reported destination gets its own decision. Tracking ends on commit, failure, cancellation or stop. |
 
-| `WebMainFrameNavigationPolicy` | Effect for this destination |
+| `SkipWebNavigationActionPolicy` | Effect |
 | --- | --- |
-| `.performDefaultHandling` | Use normal URL overrides and content rules for this request, subject to the response-time exception below. |
-| `.cancel` | Stop the navigation. At response time this prevents the new document from committing. |
-| `.allow` | Allow the destination through SkipWeb’s URL override callbacks and request a top-document blocking exception. Iframes, subresources, and cosmetic rules keep their usual filtering. |
-| `.allowUserNavigation` | Apply `.allow` and track this navigation so the policy can decide each recognized redirect. Return this again to keep tracking subsequent redirects. Tracking ends on commit, failure, or stop. |
-
-Use `engine.committedNavigationURL` for decisions about the page the user is leaving. It holds the last main-document URL the engine observed committing and can be `nil` before the first commit. The callback’s URL is the requested destination. To match callbacks to a tab across native bridge projections, compare `engine.engineIdentity`. Each engine has its own identifier, including a popup child.
+| `.allow` | Continue with ordinary content rules. The delegate has answered, so SkipWeb skips the older URL override callbacks. |
+| `.cancel` | Cancel the proposed action or prevent the response from committing. |
+| `.allowWithMainDocumentException` | Request a document-blocking exception for this destination. Child frames, subresources and cosmetic rules keep their usual filtering. A scripted navigation retains its `.page` origin. |
+| `.performDefaultHandling` | Use the existing URL overrides and ordinary content rules. Both delegate methods default to this for existing conformers. |
 
 #### Implementation tradeoffs
 
-- **Redirect timing before iOS 27.** An action during an authorized load can be either a server redirect or a separate navigation. SkipWeb waits for WebKit’s response callback when it needs to distinguish them. Cancelling there prevents the new document from committing, but the destination may already have received the request. Starting in iOS 27, WebKit can supply the navigation identity on the action itself. [WebKit navigation identity](https://developer.apple.com/documentation/webkit/wknavigationaction/mainframenavigation)
-- **Default handling after a document exception.** If SkipWeb relaxed a top-document block and evaluates the next destination at response time, WebKit cannot apply the original rules retroactively. For `.performDefaultHandling`, SkipWeb consults the ordinary URL override callback and cancels even if that callback accepts the destination. This can reject a URL the original rules would have allowed. Lists containing only cosmetic or subresource rules do not trigger this cancellation. [Document exceptions and shared controllers](SkipWebContentBlockers.md#main-document-exceptions)
-- **Android form submissions.** Android skips `shouldOverrideUrlLoading` for page-initiated POSTs, so this policy cannot approve or cancel those submissions. SkipWeb leaves the original method and request body to WebView. [Android navigation callback contract](https://developer.android.com/reference/android/webkit/WebViewClient#shouldOverrideUrlLoading(android.webkit.WebView,%20android.webkit.WebResourceRequest))
+WebKit cannot reapply a document rule after the request has been sent. If SkipWeb relaxed document rules for the request and the response delegate returns `.allow`, SkipWeb cancels the commit. Returning `.allowWithMainDocumentException` accepts that response. With `.performDefaultHandling`, SkipWeb consults the existing URL override and applies the same rule. Rule lists containing only cosmetic or subresource rules do not trigger this cancellation. [Document exceptions and shared controllers](SkipWebContentBlockers.md#main-document-exceptions)
 
 ### Download detection
 

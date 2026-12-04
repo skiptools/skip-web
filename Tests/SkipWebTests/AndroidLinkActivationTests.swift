@@ -31,11 +31,14 @@ final class AndroidLinkActivationTests: XCTestCase {
             scenario.onActivity { activity ->
                 val config = WebEngineConfiguration()
                 config.context = activity
-                config.mainFrameNavigationPolicy = { _, url, origin ->
-                    if (url.absoluteString == destination) {
-                        tapped.trySend(origin)
-                        WebMainFrameNavigationPolicy.cancel
-                    } else WebMainFrameNavigationPolicy.performDefaultHandling
+                config.navigationDelegate = object: SkipWebNavigationDelegate {
+                    override fun webEngine(engine: WebEngine, decidePolicyFor: SkipWebNavigationAction): SkipWebNavigationActionPolicy {
+                        if (decidePolicyFor.url.absoluteString == destination) {
+                            tapped.trySend(decidePolicyFor.origin)
+                            return SkipWebNavigationActionPolicy.cancel
+                        }
+                        return SkipWebNavigationActionPolicy.allow
+                    }
                 }
                 engine = WebView.preparePersistentEngine(id, config)
                 activity.setContentView(engine.webView)

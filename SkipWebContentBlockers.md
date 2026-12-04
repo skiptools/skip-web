@@ -215,7 +215,7 @@ the currently displayed page in `mainDocumentURL`, allowing a provider to distin
 page from the requested destination. Non-HTTP(S) schemes bypass this content-rule check.
 
 When the [main-frame navigation policy](README.md#main-frame-navigation-policy) returns
-`.allow` or `.allowUserNavigation`, the provider skips the main-document request for that
+`.allowWithMainDocumentException`, the provider skips the main-document request for that
 exact URL. Iframes and subresources still go through the provider, even at the same URL.
 A policy decision of `.cancel` stops the navigation before the provider runs.
 
@@ -387,7 +387,7 @@ Whitelist opt-out is enforced inside `SkipWeb`'s Android controller. If the curr
 ### Main-document exceptions
 
 When the [main-frame navigation policy](README.md#main-frame-navigation-policy) returns
-`.allow` or `.allowUserNavigation`, SkipWeb temporarily uses a version of its installed rule
+`.allowWithMainDocumentException`, SkipWeb temporarily uses a version of its installed rule
 lists that exempts the main document from `block` actions. Child documents, subresources,
 and cosmetic actions keep their original rules. When multiple managed web views share a
 `WKUserContentController`, SkipWeb keeps the ordinary lists installed so an exception in one

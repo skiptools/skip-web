@@ -1,4 +1,5 @@
 // Copyright 2024–2026 Skip
+// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import SwiftUI
@@ -908,7 +909,10 @@ extension WebView : ViewRepresentable {
         webEngine.linkMenuGeneration += 1
         // Adopt the mounted owner's callbacks when reusing a prepared or popup engine.
         // In particular, a popup must not retain its parent's script-message delegate.
-        webEngine.configuration.mainFrameNavigationPolicy = config.mainFrameNavigationPolicy
+        if webEngine.configuration !== config {
+            webEngine.configuration.navigationDelegate = config.navigationDelegate
+            webEngine.configuration.usesInheritedNavigationDelegate = config.usesInheritedNavigationDelegate
+        }
         webEngine.configuration.scriptMessageDelegate = config.scriptMessageDelegate
         webEngine.configuration.httpAuthenticationHandler = config.httpAuthenticationHandler
         webEngine.configuration.uiDelegate = config.uiDelegate

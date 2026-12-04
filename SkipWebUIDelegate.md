@@ -148,7 +148,7 @@ subsequent blocks.
 - If this contract is violated, WebKit can raise `NSInternalInconsistencyException` with: `Returned WKWebView was not created with the given configuration.`
 - On both platforms, prefer returning a child created via `platformContext.makeChildWebEngine(...)`.
 - `makeChildWebEngine()` mirrors the parent `WebEngineConfiguration` by default, including its profile and resolved content-blocker runtime. On iOS it also preserves WebKit's required configuration identity and mirrors inspectability.
-- A mirrored child starts with `mainFrameNavigationPolicy == nil`. Mounting the child assigns the policy from the mounted `WebView`, including `nil`. The callback receives the child engine, which has its own `engineIdentity`. See [main-frame navigation policy](README.md#main-frame-navigation-policy).
+- Assign a navigation delegate to the child configuration to decide its first main-frame action. A mirrored child keeps legacy navigation forwarding until its owner assigns a delegate. Mounting binds the delegate from the mounted `WebView`. Each decision receives the child engine and its own `engineIdentity`. See [main-frame navigation policy](README.md#main-frame-navigation-policy).
 - Pass an explicit configuration only when you intentionally want different child behavior. An explicit content-blocker runtime on that configuration is preserved.
 - Because popup children share the parent's resolved content-blocker runtime by default, later runtime reapplications update the child too.
 - `makeChildWebEngine()` does not automatically copy platform delegate assignments (`WKUIDelegate`, `WKNavigationDelegate`) from the parent web view; assign those explicitly when needed.
