@@ -1,4 +1,5 @@
 // Copyright 2024–2026 Skip
+// SPDX-License-Identifier: MPL-2.0
 import XCTest
 @testable import SkipWeb
 
@@ -112,6 +113,91 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
     }
 
     @Test
+    fun testExplicitAllowAnswersOnlySameTabHttpMainFrames() {
+        composeRule.runOnIdle {
+            val popup = PopupFixture()
+            try {
+                val actions = mutableListOf<String>()
+                popup.childEngine.configuration.navigationDelegate = object: SkipWebNavigationDelegate {
+                    override fun webEngine(engine: WebEngine, decidePolicyFor: SkipWebNavigationAction): SkipWebNavigationActionPolicy {
+                        org.junit.Assert.assertSame(popup.childEngine, engine)
+                        actions.add(decidePolicyFor.url.absoluteString)
+                        return SkipWebNavigationActionPolicy.allow
+                    }
+                }
+                val client = popup.childView.webViewClient
+                val target = "https://example.test/blocked"
+                org.junit.Assert.assertFalse(client.shouldOverrideUrlLoading(popup.childView, Request(target)))
+                org.junit.Assert.assertTrue(popup.policyURLs.isEmpty())
+                org.junit.Assert.assertTrue(client.shouldOverrideUrlLoading(popup.childView, Request(target, mainFrame = false)))
+                client.shouldOverrideUrlLoading(popup.childView, Request("about:blank"))
+                org.junit.Assert.assertEquals(listOf(target), actions)
+                org.junit.Assert.assertEquals(listOf(target, "about:blank"), popup.policyURLs)
+            } finally {
+                popup.close()
+            }
+        }
+    }
+
+    @Test
+    fun testOrdinaryLoadCanBeCancelledBeforeAndroidDispatch() {
+        composeRule.runOnIdle {
+            val config = WebEngineConfiguration()
+            val origins = mutableListOf<WebMainFrameNavigationOrigin>()
+            config.navigationDelegate = object: SkipWebNavigationDelegate {
+                override fun webEngine(engine: WebEngine, decidePolicyFor: SkipWebNavigationAction): SkipWebNavigationActionPolicy {
+                    origins.add(decidePolicyFor.origin)
+                    return SkipWebNavigationActionPolicy.cancel
+                }
+            }
+            val context = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+            val view = object: android.webkit.WebView(context) {
+                override fun loadUrl(url: String) {
+                    org.junit.Assert.fail("A cancelled load reached WebView.loadUrl")
+                }
+            }
+            val engine = WebEngine(configuration = config, webView = view)
+            try {
+                kotlinx.coroutines.runBlocking {
+                    try {
+                        engine.load(url = skip.foundation.URL(string = "https://example.test/page")!!)
+                        org.junit.Assert.fail("Expected load cancellation")
+                    } catch (_: skip.lib.CancellationError) {}
+                }
+                org.junit.Assert.assertEquals(listOf(WebMainFrameNavigationOrigin.page), origins)
+                org.junit.Assert.assertFalse(engine.hasPendingURLLoad)
+            } finally {
+                view.destroy()
+            }
+        }
+    }
+
+    @Test
+    fun testExplicitDocumentDecisionPrecedesBothAndroidBlockers() {
+        composeRule.runOnIdle {
+            val blocker = WebContentBlockerTests.StaticContentBlockingProvider(decision = AndroidRequestBlockDecision.block)
+            val popup = PopupFixture(WebContentBlockerConfiguration(androidMode = AndroidContentBlockingMode.custom(blocker)))
+            try {
+                val client = popup.childView.webViewClient
+                val request = Request("https://example.test/blocked")
+                var allowed = true
+                popup.childEngine.configuration.navigationDelegate = object: SkipWebNavigationDelegate {
+                    override fun webEngine(engine: WebEngine, decidePolicyFor: SkipWebNavigationAction): SkipWebNavigationActionPolicy {
+                        return if (allowed) SkipWebNavigationActionPolicy.allowWithContentBlockingException else SkipWebNavigationActionPolicy.allow
+                    }
+                }
+                org.junit.Assert.assertFalse(client.shouldOverrideUrlLoading(popup.childView, request))
+                org.junit.Assert.assertNull(client.shouldInterceptRequest(popup.childView, request))
+                org.junit.Assert.assertTrue(popup.policyURLs.isEmpty())
+                allowed = false
+                org.junit.Assert.assertTrue(client.shouldOverrideUrlLoading(popup.childView, request))
+            } finally {
+                popup.close()
+            }
+        }
+    }
+
+    @Test
     fun testDetachedContentRuleBlockRespectsChildDelegateResponse() {
         composeRule.runOnIdle {
             val target = "https://example.test/ad"
@@ -131,9 +217,9 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
         }
     }
 
-    private class Request(private val address: String): android.webkit.WebResourceRequest {
+    private class Request(private val address: String, private val mainFrame: Boolean = true): android.webkit.WebResourceRequest {
         override fun getUrl() = android.net.Uri.parse(address)
-        override fun isForMainFrame() = true
+        override fun isForMainFrame() = mainFrame
         override fun isRedirect() = false
         override fun hasGesture() = true
         override fun getMethod() = "GET"

@@ -1,4 +1,5 @@
 // Copyright 2024–2026 Skip
+// SPDX-License-Identifier: MPL-2.0
 import XCTest
 import Foundation
 #if !SKIP
@@ -61,4 +62,35 @@ func awaitCookieHeaderContains(
 }
 #endif
 
+#endif
+
+#if os(iOS) && !SKIP
+@MainActor
+class NavigationPolicyRecorder: SkipWebNavigationDelegate {
+    var actionURLs: [URL] = []
+    var responseURLs: [URL] = []
+    var decide: (URL, WebMainFrameNavigationOrigin) -> SkipWebNavigationActionPolicy
+
+    init(_ decide: @escaping (URL, WebMainFrameNavigationOrigin) -> SkipWebNavigationActionPolicy = { _, _ in .performDefaultHandling }) {
+        self.decide = decide
+    }
+
+    func webEngine(_ engine: WebEngine, decidePolicyFor action: SkipWebNavigationAction) -> SkipWebNavigationActionPolicy {
+        actionURLs.append(action.url)
+        return decide(action.url, action.origin)
+    }
+
+    func webEngine(_ engine: WebEngine, decidePolicyFor response: SkipWebNavigationResponse) -> SkipWebNavigationActionPolicy {
+        responseURLs.append(response.url)
+        return decide(response.url, response.origin)
+    }
+
+    var legacyURLs: [URL] = []
+    var rejectLegacyURL: URL?
+
+    func webEngine(_ engine: WebEngine, shouldOverrideURLLoading url: URL) -> Bool {
+        legacyURLs.append(url)
+        return rejectLegacyURL == url
+    }
+}
 #endif
