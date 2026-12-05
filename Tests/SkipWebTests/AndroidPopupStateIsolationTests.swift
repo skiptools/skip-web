@@ -183,7 +183,7 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
                 var allowed = true
                 popup.childEngine.configuration.navigationDelegate = object: SkipWebNavigationDelegate {
                     override fun webEngine(engine: WebEngine, decidePolicyFor: SkipWebNavigationAction): SkipWebNavigationActionPolicy {
-                        return if (allowed) SkipWebNavigationActionPolicy.allowWithMainDocumentException else SkipWebNavigationActionPolicy.allow
+                        return if (allowed) SkipWebNavigationActionPolicy.allowWithContentBlockingException else SkipWebNavigationActionPolicy.allow
                     }
                 }
                 org.junit.Assert.assertFalse(client.shouldOverrideUrlLoading(popup.childView, request))

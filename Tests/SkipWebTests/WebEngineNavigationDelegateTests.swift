@@ -197,10 +197,10 @@ final class WebEngineNavigationDelegateTests: XCTestCase {
 
     @MainActor
     func testDocumentExceptionForPageNavigationDoesNotAuthorizeItsRedirects() throws {
-        let delegate = NavigationPolicyRecorder { _, _ in .allowWithMainDocumentException }
+        let delegate = NavigationPolicyRecorder { _, _ in .allowWithContentBlockingException }
         let engine = WebEngine(configuration: WebEngineConfiguration(navigationDelegate: delegate))
         let url = try XCTUnwrap(URL(string: "https://example.test/watch"))
-        XCTAssertEqual(engine.mainFrameDecision(for: url, origin: .page), .allowWithMainDocumentException)
+        XCTAssertEqual(engine.mainFrameDecision(for: url, origin: .page), .allowWithContentBlockingException)
         XCTAssertFalse(engine.followsUserNavigation)
     }
 

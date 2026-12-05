@@ -28,7 +28,7 @@ final class WebContentBlockerWhitelistTests: XCTestCase {
         let nativeConfig = WKWebViewConfiguration()
         nativeConfig.userContentController = controller
         let config = WebEngineConfiguration(contentBlockers: .init(iOSRuleListPaths: [file.path]))
-        config.navigationDelegate = NavigationPolicyRecorder { _, _ in .allowWithMainDocumentException }
+        config.navigationDelegate = NavigationPolicyRecorder { _, _ in .allowWithContentBlockingException }
         let first = WebEngine(configuration: config, webView: WKWebView(frame: .zero, configuration: nativeConfig))
         var sibling: WebEngine? = WebEngine(configuration: config, webView: WKWebView(frame: .zero, configuration: nativeConfig))
         try await first.load(url: url)
@@ -53,7 +53,7 @@ final class WebContentBlockerWhitelistTests: XCTestCase {
         try rules.write(to: file, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: file) }
         let config = WebEngineConfiguration(contentBlockers: .init(iOSRuleListPaths: [file.path]))
-        config.navigationDelegate = NavigationPolicyRecorder { _, _ in .allowWithMainDocumentException }
+        config.navigationDelegate = NavigationPolicyRecorder { _, _ in .allowWithContentBlockingException }
         let engine = WebEngine(configuration: config)
         try await engine.load(url: url)
         XCTAssertEqual(server.requestCount(for: "/fixture"), 1)
@@ -80,7 +80,7 @@ final class WebContentBlockerWhitelistTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: file) }
         let config = WebEngineConfiguration(contentBlockers: .init(iOSRuleListPaths: [file.path]))
         config.navigationDelegate = NavigationPolicyRecorder { target, _ in
-            target == initial ? .allowWithMainDocumentException : .allow
+            target == initial ? .allowWithContentBlockingException : .allow
         }
         let engine = WebEngine(configuration: config)
         if shouldCommit {

@@ -2071,7 +2071,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
             possibleRedirectNavigation = provisionalWKNavigation
             provisionalWKNavigation = nil
         }
-        if decision == .allowWithMainDocumentException {
+        if decision == .allowWithContentBlockingException {
             if !sharesRuleController, permittedRuleLists == nil, let runtime = contentBlockerRuntime,
                !runtime.configuration.iOSRuleListPaths.isEmpty, let lists = await runtime.permittedDocumentLists() {
                 guard generation == actionGeneration else { return .cancel }
@@ -2115,7 +2115,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
             guard usedDocumentException || overridden else { return .allow }
         case .allow:
             guard usedDocumentException else { return .allow }
-        case .allowWithMainDocumentException:
+        case .allowWithContentBlockingException:
             return .allow
         }
         endMainFrameNavigation()
@@ -2135,7 +2135,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         let decision = mainFrameDecision(for: target, origin: userSelected ? .hostCommand : .page)
         if decision == .cancel { return false }
         androidContentBlockerController.allowedDocumentURL.set(
-            decision == .allowWithMainDocumentException ? target.absoluteString : nil
+            decision == .allowWithContentBlockingException ? target.absoluteString : nil
         )
         #else
         pendingHostNavigationURL = userSelected ? target : nil
@@ -2160,7 +2160,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
 
     // SKIP @nobridge
     private func updateUserNavigation(origin: WebMainFrameNavigationOrigin, decision: SkipWebNavigationActionPolicy) {
-        followsUserNavigation = origin != .page && (decision == .allow || decision == .allowWithMainDocumentException)
+        followsUserNavigation = origin != .page && (decision == .allow || decision == .allowWithContentBlockingException)
     }
 
     private var persistentOwnershipEnded = false
@@ -5182,7 +5182,7 @@ final class AndroidEngineWebViewClient : android.webkit.WebViewClient {
                 ? .redirectOfUserNavigation : (link ? .confirmedLink : .page)
             let decision = engine.mainFrameDecision(for: url, origin: origin)
             useURLOverrides = decision == .performDefaultHandling
-            let exemptDocument = decision == .allowWithMainDocumentException
+            let exemptDocument = decision == .allowWithContentBlockingException
             engine.androidContentBlockerController.allowedDocumentURL.set(exemptDocument ? url.absoluteString : nil)
             if decision == .cancel { return true }
             if !exemptDocument && engine.androidContentBlockerController.shouldBlockMainFrameNavigation(
@@ -5788,8 +5788,8 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
     case allow
     /// Stop this request or prevent this response from committing.
     case cancel
-    /// Request an exception to document-blocking rules for this destination only.
-    case allowWithMainDocumentException
+    /// Request a content-blocking exception for this main document. Iframes and subresources keep their usual filtering.
+    case allowWithContentBlockingException
     /// Defer to the existing URL override and ordinary content rules. Both delegate methods default to this.
     case performDefaultHandling
 }

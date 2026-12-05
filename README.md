@@ -365,7 +365,7 @@ final class ReaderNavigationDelegate: SkipWebNavigationDelegate {
 
     private func decision(for url: URL, origin: WebMainFrameNavigationOrigin) -> SkipWebNavigationActionPolicy {
         if url.host == "docs.example.org", origin != .page {
-            return .allowWithMainDocumentException
+            return .allowWithContentBlockingException
         }
         return .allow
     }
@@ -393,12 +393,12 @@ New windows use the [window delegate](SkipWebUIDelegate.md). A detached popup ca
 | --- | --- |
 | `.allow` | Continue with ordinary content rules. The delegate has answered, so SkipWeb skips the older URL override callbacks. |
 | `.cancel` | Cancel the proposed action or prevent the response from committing. |
-| `.allowWithMainDocumentException` | Request a document-blocking exception for this destination. Child frames, subresources and cosmetic rules keep their usual filtering. A scripted navigation retains its `.page` origin. |
+| `.allowWithContentBlockingException` | Request a document-blocking exception for this destination. Child frames, subresources and cosmetic rules keep their usual filtering. A scripted navigation retains its `.page` origin. |
 | `.performDefaultHandling` | Use the existing URL overrides and ordinary content rules. Both delegate methods default to this for existing conformers. |
 
 #### Implementation tradeoffs
 
-WebKit cannot reapply a document rule after the request has been sent. If SkipWeb relaxed document rules for the request and the response delegate returns `.allow`, SkipWeb cancels the commit. Returning `.allowWithMainDocumentException` accepts that response. With `.performDefaultHandling`, SkipWeb consults the existing URL override and applies the same rule. Rule lists containing only cosmetic or subresource rules do not trigger this cancellation. [Document exceptions and shared controllers](SkipWebContentBlockers.md#main-document-exceptions)
+WebKit cannot reapply a document rule after the request has been sent. If SkipWeb relaxed document rules for the request and the response delegate returns `.allow`, SkipWeb cancels the commit. Returning `.allowWithContentBlockingException` accepts that response. With `.performDefaultHandling`, SkipWeb consults the existing URL override and applies the same rule. Rule lists containing only cosmetic or subresource rules do not trigger this cancellation. [Document exceptions and shared controllers](SkipWebContentBlockers.md#main-document-exceptions)
 
 ### Download detection
 
