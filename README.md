@@ -389,6 +389,10 @@ New windows use the [window delegate](SkipWebUIDelegate.md). A detached popup ca
 | `.confirmedLink` | A trusted, unmodified primary click followed an anchor to this exact address in the main frame. Android reports `.page` when the provider lacks isolated-world verification. |
 | `.redirectOfUserNavigation` | A recognized server redirect in a verified user navigation the delegate allowed. Each reported destination gets its own decision. Tracking ends on commit, failure, cancellation or stop. |
 
+For example, WebKit reports a user-selected `HTTPS://Example.org:443` as `https://example.org/`. SkipWeb still reports `.hostCommand` for that request. Paths retain their case, so a command for `/Watch` grants no permission to open `/watch`.
+
+On Android, SkipWeb uses Chromium’s spelling of the selected URL for the document-blocking exception when a live main frame supports isolated JavaScript. Before that frame is available, it uses the URL supplied by the host.
+
 | `SkipWebNavigationActionPolicy` | Effect |
 | --- | --- |
 | `.allow` | Continue with ordinary content rules. The delegate has answered, so SkipWeb skips the older URL override callbacks. |

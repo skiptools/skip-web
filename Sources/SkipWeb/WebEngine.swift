@@ -1713,17 +1713,20 @@ extension WebCookie {
 #endif
 
 #if !SKIP
-/// Forwards WebKit script messages without letting `WKUserContentController` retain its engine.
+/// A popup can share its opener's content controller. Route messages by the sending web view.
 @MainActor
-private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessageHandler {
-    private weak var webEngine: WebEngine?
+private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandler {
+    static let shared = WebEngineScriptMessageRouter()
+    private let owners = NSMapTable<WKWebView, WebEngine>.weakToWeakObjects()
 
-    init(webEngine: WebEngine) {
-        self.webEngine = webEngine
+    func register(_ engine: WebEngine) {
+        owners.setObject(engine, forKey: engine.webView)
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        webEngine?.userContentController(userContentController, didReceive: message)
+        guard let sender = message.webView, let engine = owners.object(forKey: sender),
+              engine.registeredMessageHandlerNames.contains(message.name) else { return }
+        engine.userContentController(userContentController, didReceive: message)
     }
 }
 #endif
@@ -1837,7 +1840,6 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     private var configurationNavigationDelegate: WebEngineConfigurationNavigationDelegate?
     private var profileSetupError: WebProfileError?
     private var iosContentBlockerSetupTask: Task<[WebContentBlockerError], Never>?
-    private lazy var weakScriptMessageHandler = WeakWebEngineScriptMessageHandler(webEngine: self)
     #else
     private var profileSetupError: WebProfileError?
     private var androidProfileCookieManager: android.webkit.CookieManager?
@@ -1869,8 +1871,6 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     public var hasPendingURLLoad: Bool { pendingURLLoadID != nil }
     private var pendingURLLoadID: UUID?
     // SKIP @nobridge
-    var pendingHostNavigationURL: URL?
-    // SKIP @nobridge
     var followsUserNavigation = false
 
     /// The capture listener runs before page click handlers and never grants permission by itself.
@@ -1880,7 +1880,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         let save = """
             prompt("\(promptKey)", JSON.stringify([link.href, location.href, window === top]));
         """
-        let consume = ""
+        let consume = "if (window === top) globalThis.SkipWebHostURL.postMessage('ready');"
         #else
         let save = "activation = {href: link.href, at: performance.now()};"
         let consume = """
@@ -1918,6 +1918,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     var linkActivation: AndroidLinkActivation?
     private lazy var linkPromptKey = UUID().uuidString
     private var linkObserver: androidx.webkit.ScriptHandler?
+    private var hostURLFrame: androidx.webkit.JavaScriptReplyProxy?
 
     func installLinkObserver() {
         guard linkObserver == nil, configuration.navigationPolicyDelegate != nil,
@@ -1925,8 +1926,38 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         let origins: kotlin.collections.MutableSet<String> = kotlin.collections.HashSet()
         origins.add("*")
         let world = WebViewCompat.getExecutionWorld(webView, "SkipWeb.LinkActivation")
+        WebViewCompat.addWebMessageListener(webView, "SkipWebHostURL", origins, world) { _, _, _, mainFrame, reply in
+            if mainFrame { self.hostURLFrame = reply }
+        }
         linkObserver = WebViewCompat.addJavaScriptOnEvent(webView, Self.linkActivationScript(promptKey: linkPromptKey),
             WebViewCompat.INJECTION_EVENT_DOCUMENT_START, origins, world)
+    }
+
+    /// Asks Chromium's own URL parser for the exact document exception key. This frame
+    /// belongs to the app's isolated world. An unavailable or retired frame leaves the
+    /// selected URL unchanged; it never grants permission to a different pending load.
+    private func androidHostDocumentURL(_ url: URL) async -> URL {
+        let frame = hostURLFrame
+        guard frame != nil, let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return url }
+        var serialized: String?
+        /* SKIP INSERT:
+        val script = "new URL(" + org.json.JSONObject.quote(url.absoluteString) + ").href"
+        serialized = kotlinx.coroutines.withTimeoutOrNull(500L) {
+            suspendCancellableCoroutine<String?> { result ->
+                frame.executeJavaScript(script, object : androidx.webkit.WebViewOutcomeReceiver<String, androidx.webkit.JavaScriptExecutionException> {
+                    override fun onResult(value: String) {
+                        if (result.isActive) result.resume(org.json.JSONTokener(value).nextValue() as? String)
+                    }
+                    override fun onError(error: androidx.webkit.JavaScriptExecutionException) {
+                        if (result.isActive) result.resume(null)
+                    }
+                })
+            }
+        }
+        */
+        if let serialized, let result = URL(string: serialized) { return result }
+        return url
     }
 
     // A synchronous prompt callback runs before WebView decides navigation. Its per-engine
@@ -1954,8 +1985,8 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         authorizedRedirectURL = nil
         mainFrameActionURL = nil
         deferredMainFrameAction = nil
-        #endif
         pendingHostNavigationURL = nil
+        #endif
         followsUserNavigation = false
         #if SKIP
         androidContentBlockerController.allowedDocumentURL.set(nil)
@@ -1964,6 +1995,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     }
 
     #if !SKIP
+    private var pendingHostNavigationURL: URL?
     private var provisionalWKNavigation: WKNavigation?
     private var possibleRedirectNavigation: WKNavigation?
     private var authorizedWKNavigation: WKNavigation?
@@ -2031,6 +2063,18 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         event.perform(NSSelectorFromString("mainFrameNavigation"))?.takeUnretainedValue() as? WKNavigation
     }
 
+    /// WebKit serializes HTTP URLs before delivering them to the delegate. Use its own
+    /// parser for spellings that differ, in a world where page scripts cannot replace it.
+    private func matchesHostCommand(_ target: URL) async -> Bool {
+        guard let selected = pendingHostNavigationURL else { return false }
+        if selected.absoluteString == target.absoluteString { return true }
+        let matches = try? await webView.callAsyncJavaScript(
+            "return new URL(selected).href === destination",
+            arguments: ["selected": selected.absoluteString, "destination": target.absoluteString],
+            in: nil, contentWorld: .world(name: "SkipWeb.LinkActivation"))
+        return matches as? Bool == true
+    }
+
     /// Verifies link activation inside a content world the page cannot write to.
     /// Reading in the initiating frame also handles a child anchor targeting the top window.
     func iosMainFrameDecision(_ action: WKNavigationAction) async -> SkipWebNavigationActionPolicy {
@@ -2039,7 +2083,9 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         actionGeneration += 1
         let generation = actionGeneration
         var origin = WebMainFrameNavigationOrigin.page
-        if #available(iOS 27, macOS 27, *), let nav = Self.mainFrameNavigation(of: action),
+        if await matchesHostCommand(target) {
+            origin = .hostCommand
+        } else if #available(iOS 27, macOS 27, *), let nav = Self.mainFrameNavigation(of: action),
            nav === authorizedWKNavigation, followsUserNavigation {
             origin = .redirectOfUserNavigation
         } else if followsUserNavigation, authorizedRedirectURL == target {
@@ -2062,6 +2108,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         }
         deferredMainFrameAction = nil
         authorizedRedirectURL = nil
+        pendingHostNavigationURL = nil
         let decision = mainFrameDecision(for: target, origin: origin)
         mainFrameActionURL = target
         if #available(iOS 27, macOS 27, *) {
@@ -2129,8 +2176,9 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     func prepareHostNavigation(_ target: URL?, userSelected: Bool = true) -> Bool {
         guard let target else { return true }
         endMainFrameNavigation()
+        let scheme = target.scheme?.lowercased()
         guard configuration.navigationPolicyDelegate != nil,
-              target.scheme == "http" || target.scheme == "https" else { return true }
+              scheme == "http" || scheme == "https" else { return true }
         #if SKIP
         let decision = mainFrameDecision(for: target, origin: userSelected ? .hostCommand : .page)
         if decision == .cancel { return false }
@@ -2145,16 +2193,14 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
 
     // SKIP @nobridge
     func mainFrameDecision(for target: URL, origin: WebMainFrameNavigationOrigin) -> SkipWebNavigationActionPolicy {
+        let scheme = target.scheme?.lowercased()
         guard let delegate = configuration.navigationPolicyDelegate,
-              target.scheme == "http" || target.scheme == "https" else {
+              scheme == "http" || scheme == "https" else {
             followsUserNavigation = false
-            pendingHostNavigationURL = nil
             return .performDefaultHandling
         }
-        let effectiveOrigin: WebMainFrameNavigationOrigin = pendingHostNavigationURL == target ? .hostCommand : origin
-        pendingHostNavigationURL = nil
-        let decision = delegate.webEngine(self, decidePolicyFor: SkipWebNavigationAction(url: target, origin: effectiveOrigin))
-        updateUserNavigation(origin: effectiveOrigin, decision: decision)
+        let decision = delegate.webEngine(self, decidePolicyFor: SkipWebNavigationAction(url: target, origin: origin))
+        updateUserNavigation(origin: origin, decision: decision)
         return decision
     }
 
@@ -3535,7 +3581,10 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         if persistentOwnershipEnded || pendingURLLoadID != requestID { throw CancellationError() }
         try throwProfileSetupErrorIfNeeded()
         #if SKIP
-        guard prepareHostNavigation(url, userSelected: userSelected) else { throw CancellationError() }
+        let policyURL = userSelected ? await androidHostDocumentURL(url) : url
+        try Task.checkCancellation()
+        guard !persistentOwnershipEnded, pendingURLLoadID == requestID,
+              prepareHostNavigation(policyURL, userSelected: userSelected) else { throw CancellationError() }
         #endif
         prepareWebsiteMode(for: url)
         let urlString = url.absoluteString
@@ -4540,16 +4589,23 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     public func refreshMessageHandlers() {
         let userContentController = webView.configuration.userContentController
         let systemMessageHandlers = configuration.capturesConsoleOutput ? Self.systemMessageHandlers : []
-        for messageHandlerName in systemMessageHandlers + Array(configuration.allRegisteredMessageHandlerNames) {
+        let names = Set(systemMessageHandlers).union(configuration.allRegisteredMessageHandlerNames)
+        let router = WebEngineScriptMessageRouter.shared
+        router.register(self)
+        for messageHandlerName in names {
             // Sometimes we reuse an underlying WKWebView for a new SwiftUI component.
             userContentController.removeScriptMessageHandler(forName: messageHandlerName, contentWorld: .page)
-            userContentController.add(weakScriptMessageHandler, contentWorld: .page, name: messageHandlerName)
-            registeredMessageHandlerNames.insert(messageHandlerName)
+            userContentController.add(router, contentWorld: .page, name: messageHandlerName)
         }
-        for missing in registeredMessageHandlerNames.subtracting(Set(systemMessageHandlers).union(configuration.allRegisteredMessageHandlerNames)) {
-            userContentController.removeScriptMessageHandler(forName: missing, contentWorld: .page)
-            registeredMessageHandlerNames.remove(missing)
+        for missing in registeredMessageHandlerNames.subtracting(names) {
+            let usedBySibling = Self.profileEngines.contains { reference in
+                guard let owner = reference.engine, owner !== self else { return false }
+                return owner.webView.configuration.userContentController === userContentController
+                    && owner.registeredMessageHandlerNames.contains(missing)
+            }
+            if !usedBySibling { userContentController.removeScriptMessageHandler(forName: missing, contentWorld: .page) }
         }
+        registeredMessageHandlerNames = names
     }
     
     @MainActor

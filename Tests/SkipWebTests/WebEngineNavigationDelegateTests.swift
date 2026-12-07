@@ -173,7 +173,62 @@ final class WebEngineNavigationDelegateTests: XCTestCase {
     }
 
     @MainActor
-    func testHostCommandIsBoundToOneTargetAndCommitEndsItsRedirectPermission() throws {
+    func testUserSelectedURLsKeepTheirOriginAfterWebKitSerializesThem() async throws {
+        let samples = [
+            ("https://example.test", "https://example.test/"),
+            ("HTTPS://EXAMPLE.TEST:00443", "https://example.test/"),
+            ("http://example.test:80/watch/./clip", "http://example.test/watch/clip"),
+            ("https://example.test:/old/%2e%2e/Watch?q=a'b#Part", "https://example.test/Watch?q=a%27b#Part"),
+            ("http://127.1:8080/watch", "http://127.0.0.1:8080/watch"),
+            ("http://[2001:0db8:0:0:0:0:0:1]/watch", "http://[2001:db8::1]/watch"),
+        ]
+        let delegate = NavigationPolicyRecorder()
+        let engine = WebEngine(configuration: WebEngineConfiguration(navigationDelegate: delegate))
+        let navigator = WebViewNavigator()
+        navigator.webEngine = engine
+        for (selected, expected) in samples {
+            let decided = expectation(description: selected)
+            delegate.decide = { destination, origin in
+                XCTAssertEqual(destination.absoluteString, expected, selected)
+                XCTAssertEqual(origin, .hostCommand, selected)
+                decided.fulfill()
+                return .cancel
+            }
+            navigator.loadUserSelectedURL(try XCTUnwrap(URL(string: selected)))
+            await fulfillment(of: [decided], timeout: 5)
+        }
+    }
+
+    @MainActor
+    func testDifferentWebKitDestinationsDoNotInheritAHostCommand() async throws {
+        let selected = try XCTUnwrap(URL(string: "https://EXAMPLE.test/Watch%2FClip?a=1&a=2#Part"))
+        let destinations = [
+            "https://other.test/Watch%2FClip?a=1&a=2#Part",
+            "http://example.test/Watch%2FClip?a=1&a=2#Part",
+            "https://example.test:8443/Watch%2FClip?a=1&a=2#Part",
+            "https://example.test/watch%2FClip?a=1&a=2#Part",
+            "https://example.test/Watch/Clip?a=1&a=2#Part",
+            "https://example.test/Watch%2FClip/?a=1&a=2#Part",
+            "https://example.test/Watch%2FClip?a=2&a=1#Part",
+            "https://example.test/Watch%2FClip?a=1&a=2#Other",
+        ]
+        let delegate = NavigationPolicyRecorder()
+        let engine = WebEngine(configuration: WebEngineConfiguration(navigationDelegate: delegate))
+        for address in destinations {
+            let decided = expectation(description: address)
+            delegate.decide = { _, origin in
+                XCTAssertEqual(origin, .page, address)
+                decided.fulfill()
+                return .cancel
+            }
+            engine.prepareHostNavigation(selected)
+            engine.webView.load(URLRequest(url: try XCTUnwrap(URL(string: address))))
+            await fulfillment(of: [decided], timeout: 5)
+        }
+    }
+
+    @MainActor
+    func testCommitEndsTheHostCommandsRedirectPermission() throws {
         let target = try XCTUnwrap(URL(string: "https://example.test/watch"))
         let configuration = WebEngineConfiguration()
         var origins: [WebMainFrameNavigationOrigin] = []
@@ -182,8 +237,7 @@ final class WebEngineNavigationDelegateTests: XCTestCase {
             return origin == .hostCommand ? .allow : .performDefaultHandling
         }
         let engine = WebEngine(configuration: configuration)
-        engine.prepareHostNavigation(target)
-        XCTAssertEqual(engine.mainFrameDecision(for: target, origin: .page), .allow)
+        XCTAssertEqual(engine.mainFrameDecision(for: target, origin: .hostCommand), .allow)
         XCTAssertTrue(engine.followsUserNavigation)
         engine.endMainFrameNavigation(committed: target)
         XCTAssertFalse(engine.followsUserNavigation)

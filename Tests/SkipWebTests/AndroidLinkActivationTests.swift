@@ -16,6 +16,88 @@ final class AndroidLinkActivationTests: XCTestCase {
     }
 
     @Test
+    fun testHostLoadsUseTheIsolatedChromiumURLWithItsOriginalPathQueryAndFragment() {
+        org.junit.Assume.assumeFalse("Requires Chromium's URL parser", isRobolectric)
+        org.junit.Assume.assumeTrue(androidx.webkit.WebViewFeature.isFeatureSupported(
+            androidx.webkit.WebViewFeature.JS_INJECTION_IN_FRAME_AND_WORLD))
+        val scenario = androidx.test.core.app.ActivityScenario.launch(androidx.activity.ComponentActivity::class.java)
+        val id = java.util.UUID.randomUUID().toString()
+        val server = WebsiteDataTestServer()
+        val source = kotlinx.coroutines.runBlocking { server.start() }
+        val selections = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val blockedDocuments = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+        val port = source.port
+        val expectedDocument = "http://localhost:$port/selected?sig=a%2Fb#Player"
+        lateinit var engine: WebEngine
+        try {
+            scenario.onActivity { activity ->
+                val config = WebEngineConfiguration()
+                config.context = activity
+                val filter = object : AndroidContentBlockingProvider {
+                    override val persistentCosmeticRules: skip.lib.Array<AndroidCosmeticRule> = skip.lib.arrayOf()
+                    override fun navigationCosmeticRules(for_: AndroidPageContext): skip.lib.Array<AndroidCosmeticRule> = skip.lib.arrayOf()
+                    override fun requestDecision(for_: AndroidBlockableRequest): AndroidRequestBlockDecision {
+                        if (for_.isForMainFrame && for_.url.path == "/selected") {
+                            blockedDocuments.trySend(for_.url.absoluteString)
+                            return AndroidRequestBlockDecision.block
+                        }
+                        return AndroidRequestBlockDecision.allow
+                    }
+                }
+                config.contentBlockers = WebContentBlockerConfiguration(androidMode = AndroidContentBlockingMode.custom(filter))
+                config.navigationDelegate = object : SkipWebNavigationDelegate {
+                    override fun webEngine(engine: WebEngine, decidePolicyFor: SkipWebNavigationAction): SkipWebNavigationActionPolicy {
+                        if (decidePolicyFor.origin == WebMainFrameNavigationOrigin.hostCommand) {
+                            selections.trySend(decidePolicyFor.url.absoluteString)
+                            return if (decidePolicyFor.url.absoluteString == expectedDocument)
+                                SkipWebNavigationActionPolicy.allowWithContentBlockingException else SkipWebNavigationActionPolicy.cancel
+                        }
+                        return SkipWebNavigationActionPolicy.allow
+                    }
+                }
+                engine = WebView.preparePersistentEngine(id, config)
+                activity.setContentView(engine.webView)
+            }
+            kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.withTimeout(15_000) {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        val cold = "http://CoLd.test:80"
+                        engine.scheduleLoad(skip.foundation.URL(string = cold)!!, userSelected = true)
+                        org.junit.Assert.assertEquals(cold, selections.receive())
+                        engine.load(source)
+                        engine.evaluate("globalThis.URL = () => 'https://other.test/'")
+                        for ((raw, expected) in listOf(
+                            "HTTPS://ExAmPlE.test:443" to "https://example.test/",
+                            "http://ExAmPlE.test:8080/a/%2e%2e/Show/?sig=a%2Fb#Player" to
+                                "http://example.test:8080/Show/?sig=a%2Fb#Player",
+                            "https://example.test/Show" to "https://example.test/Show")) {
+                            engine.scheduleLoad(skip.foundation.URL(string = raw)!!, userSelected = true)
+                            org.junit.Assert.assertEquals(expected, selections.receive())
+                        }
+                        val selected = skip.foundation.URL(string = "http://LOCALHOST:$port/old/%2e%2e/selected?sig=a%2Fb#Player")!!
+                        engine.scheduleLoad(selected, userSelected = true)
+                        org.junit.Assert.assertEquals(expectedDocument, selections.receive())
+                        while (engine.hasPendingURLLoad) kotlinx.coroutines.delay(25)
+                        org.junit.Assert.assertEquals(expectedDocument, engine.webView.url)
+                        org.junit.Assert.assertEquals(1, server.requestCount("/selected?sig=a%2Fb"))
+                        engine.load(source)
+                        engine.scheduleLoad(skip.foundation.URL(string = expectedDocument)!!, userSelected = false)
+                        org.junit.Assert.assertEquals(expectedDocument, blockedDocuments.receive())
+                        org.junit.Assert.assertEquals(1, server.requestCount("/selected?sig=a%2Fb"))
+                    }
+                }
+            }
+        } finally {
+            scenario.onActivity { activity ->
+                activity.setContentView(android.widget.FrameLayout(activity))
+                WebView.removePersistentWebView(id)
+            }
+            scenario.close()
+            server.stop()
+        }
+    }
+
+    @Test
     fun testTapOnImageOpensItsAnchorAsAConfirmedLink() {
         org.junit.Assume.assumeFalse("Requires touch input in Chromium", isRobolectric)
         val scenario = androidx.test.core.app.ActivityScenario.launch(androidx.activity.ComponentActivity::class.java)
