@@ -1851,6 +1851,9 @@ private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandl
     private lazy var androidInternalWebViewClient = AndroidEngineWebViewClient(engine: self)
     private var androidEmbeddedNavigationClient: android.webkit.WebViewClient?
     private var androidLegacyNavigationDelegate: WebEngineDelegate?
+    /// Routes a child's native close notification without making the opener own its children.
+    var androidPopupOpener: WeakReference<SkipWebChromeClient>?
+    private var destroyPopupOnDetach = false
     private var androidPendingPageLoadCallbacks: [UUID: (Result<Void, Error>) -> Void] = [:]
     private var androidScriptMessageFacadeHandler: ScriptHandler?
     private var androidUserScriptHandlers: [ScriptHandler] = []
@@ -2263,7 +2266,31 @@ private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandl
     }
 
     #if SKIP
-    /// Idempotent teardown shared by explicit profile retirement and persistent-cache eviction.
+    /// Permanently closes this Android popup child and cancels its pending navigation.
+    ///
+    /// Call on the main thread when discarding the child, including one rejected before
+    /// it was displayed. If the child is mounted, remove it from the UI so it can detach.
+    /// SkipWeb destroys the native view on the main thread after detachment.
+    /// Repeated calls are safe. A closed child cannot be reused.
+    public func closeAndroidPopup() {
+        guard !persistentOwnershipEnded else { return }
+        androidPopupOpener = nil
+        endPersistentOwnership()
+        destroyPopupOnDetach = true
+        if !webView.isAttachedToWindow { scheduleClosedPopupDestruction() }
+    }
+
+    /// Leaves framework navigation and detach callbacks before destroying the child.
+    fileprivate func scheduleClosedPopupDestruction() {
+        guard destroyPopupOnDetach else { return }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if !self.nativeViewRetired && !self.webView.isAttachedToWindow {
+                self.destroyNativeView()
+            }
+        }
+    }
+
+    /// Idempotent teardown shared by profile retirement, popup closure and persistent-cache eviction.
     func destroyNativeView() {
         if nativeViewRetired { return }
         nativeViewRetired = true
@@ -2437,6 +2464,7 @@ private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandl
     /// Cancels scheduled and in-flight navigation, resolving a waiting load with cancellation.
     public func stopLoading() {
         endMainFrameNavigation()
+        guard !nativeViewRetired else { return }
         cancelHTTPAuthenticationRequests()
         pendingURLLoadID = nil
         scheduledLoad?.cancel()
@@ -4721,6 +4749,7 @@ private final class AndroidLinkMenuAttachmentListener: android.view.View.OnAttac
 
     override func onViewDetachedFromWindow(view: android.view.View) {
         engine?.linkMenuGeneration += 1
+        engine?.scheduleClosedPopupDestruction()
     }
 }
 
@@ -5774,7 +5803,9 @@ public protocol SkipWebUIDelegate: AnyObject {
     ///
     /// Platform behavior:
     /// - iOS: invoked from `WKUIDelegate.webViewDidClose(_:)`.
-    /// - Android: invoked from `WebChromeClient.onCloseWindow`.
+    /// - Android: invoked from `WebChromeClient.onCloseWindow` when no
+    ///   `androidCloseWindowHandler` is set. Remove the child from the UI and call
+    ///   `closeAndroidPopup()` when discarding it.
     func webViewDidClose(_ webView: WebView, child: WebEngine)
 }
 
@@ -5949,7 +5980,8 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
     /// Think of it as the Android popup hook that runs before `SkipWebUIDelegate`:
     /// return a child `WebEngine` to allow popup creation, or `nil` to deny it.
     public var androidCreateWindowHandler: ((WebView, WebWindowRequest, AndroidCreateWindowParams) -> WebEngine?)?
-    /// Optional Android-only callback for popup child-window closure events.
+    /// Handles a page's request to close an Android popup in place of the UI delegate.
+    /// Remove the child from the UI and call its `closeAndroidPopup()` when discarding it.
     public var androidCloseWindowHandler: ((WebView, WebEngine) -> Void)?
     #endif
 

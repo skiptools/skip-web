@@ -115,6 +115,20 @@ struct PopupHostView: View {
 }
 ```
 
+## Closing an Android popup
+
+Keep the child engine returned from the creation callback for as long as the host owns
+the popup. When the user closes its tab or the host rejects a child it already created,
+call `child.closeAndroidPopup()` on the main thread. Use the same cleanup when the page
+calls `window.close()`. SkipWeb delivers that request once through
+`WebEngineConfiguration.androidCloseWindowHandler` if set, or `webViewDidClose(_:child:)`
+otherwise.
+
+If the popup is displayed, remove it from your UI as part of closing it. The method
+cancels pending navigation and schedules native destruction after the view detaches.
+A child that was never displayed can be closed immediately. Repeated calls are safe.
+Keep the engine alive when temporarily hiding a popup you intend to show again.
+
 ## Handling a blocked Android popup
 
 A content rule can reject a popup’s first HTTP(S) main-frame navigation before the child
@@ -133,8 +147,9 @@ func webEngineDidBlockContentRuleNavigation(_ engine: WebEngine, to url: URL) ->
 }
 ```
 
-Here `pendingPopups` is the caller’s tracker. It can release the pending child and cancel
-its timer even when several children requested the same URL. Returning `true` consumes
+Here `pendingPopups` is the caller’s tracker. When discarding the blocked child, it
+calls `engine.closeAndroidPopup()`, removes the child from the tracker and cancels its
+timer, even when several children requested the same URL. Returning `true` consumes
 the notification. Returning `false` (the default) forwards it to the opener’s
 `onContentRuleBlockedNavigation` callback, if set. Either way, the navigation is already
 blocked. Once the child mounts, its own `WebView.onContentRuleBlockedNavigation` receives

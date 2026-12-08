@@ -676,6 +676,10 @@ Callbacks are platform-agnostic, but invocation source differs:
 | `webView(_:createWebViewWith:platformContext:)` | Called from `WKUIDelegate.createWebViewWith` | Called from `WebChromeClient.onCreateWindow` |
 | `webViewDidClose(_:child:)` | Called from `WKUIDelegate.webViewDidClose` | Called from `WebChromeClient.onCloseWindow` |
 
+On Android, call `child.closeAndroidPopup()` when you permanently discard a popup.
+If it is displayed, remove it from the UI so SkipWeb can destroy the native view after it
+detaches. See [closing an Android popup](SkipWebUIDelegate.md#closing-an-android-popup).
+
 `WebWindowRequest.targetURL` may be `nil` on Android during `onCreateWindow`.
 `PlatformCreateWindowContext` aliases `WebKitCreateWindowParams` on iOS and `AndroidCreateWindowParams` on Android.
 
