@@ -1,4 +1,5 @@
 // Copyright 2024–2026 Skip
+// SPDX-License-Identifier: MPL-2.0
 #if !SKIP_BRIDGE
 import Foundation
 import SwiftUI
@@ -635,6 +636,14 @@ public struct AndroidCosmeticRule: Equatable, Sendable {
 
 @MainActor
 public protocol SkipWebNavigationDelegate {
+    /// Decides a same-tab HTTP(S) main-frame request on the UI thread.
+    /// Android omits page-initiated POSTs. New windows are handled by the UI delegate.
+    func webEngine(_ engine: WebEngine, decidePolicyFor action: SkipWebNavigationAction) -> SkipWebNavigationActionPolicy
+
+    /// Apple calls this when it can first decide a destination at response time, before commit.
+    /// The request has already been sent. Android decides requests at action time only.
+    func webEngine(_ engine: WebEngine, decidePolicyFor response: SkipWebNavigationResponse) -> SkipWebNavigationActionPolicy
+
     /// Asks whether a main-frame navigation should be cancelled.
     ///
     /// Return `true` after handling a URL in native code. Return `false` to let the web view load it.
@@ -658,6 +667,14 @@ public protocol SkipWebNavigationDelegate {
 }
 
 public extension SkipWebNavigationDelegate {
+    func webEngine(_ engine: WebEngine, decidePolicyFor action: SkipWebNavigationAction) -> SkipWebNavigationActionPolicy {
+        .performDefaultHandling
+    }
+
+    func webEngine(_ engine: WebEngine, decidePolicyFor response: SkipWebNavigationResponse) -> SkipWebNavigationActionPolicy {
+        .performDefaultHandling
+    }
+
     func webEngine(_ engine: WebEngine, shouldOverrideURLLoading url: URL) -> Bool {
         false
     }
@@ -687,11 +704,10 @@ public extension SkipWebNavigationDelegate {
 @MainActor
 private final class WebEngineConfigurationNavigationDelegate: NSObject, WKNavigationDelegate {
     weak var engine: WebEngine?
-    let navigationDelegate: (any SkipWebNavigationDelegate)?
+    var navigationDelegate: (any SkipWebNavigationDelegate)? { engine?.configuration.navigationDelegate }
 
-    init(engine: WebEngine, navigationDelegate: (any SkipWebNavigationDelegate)?) {
+    init(engine: WebEngine) {
         self.engine = engine
-        self.navigationDelegate = navigationDelegate
     }
 
     func webView(
@@ -704,7 +720,9 @@ private final class WebEngineConfigurationNavigationDelegate: NSObject, WKNaviga
               let url = navigationAction.request.url else {
             return (.allow, preferences)
         }
-        let shouldCancel = navigationDelegate?.webEngine(engine, shouldOverrideURLLoading: url) ?? false
+        let policy = await engine.iosMainFrameDecision(navigationAction)
+        let shouldCancel = policy == .cancel || (policy == .performDefaultHandling &&
+            (navigationDelegate?.webEngine(engine, shouldOverrideURLLoading: url) ?? false))
         if !shouldCancel, engine.configuration.desktopWebsiteForURL != nil {
             engine.prepareWebsiteMode(for: url)
             preferences.preferredContentMode = engine.isDesktopWebsite ? .desktop : .mobile
@@ -723,11 +741,17 @@ private final class WebEngineConfigurationNavigationDelegate: NSObject, WKNaviga
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard let engine else { return }
+        engine.startedMainFrameNavigation(navigation)
         engine.beginHTTPAuthenticationNavigation()
         navigationDelegate?.webEngineDidStartProvisionalNavigation(engine)
     }
 
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        engine?.receivedServerRedirect(navigation, url: webView.url)
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        engine?.finishedMainFrameNavigation(navigation, committed: webView.url)
         guard let engine else { return }
         navigationDelegate?.webEngineDidCommitNavigation(engine)
     }
@@ -739,11 +763,13 @@ private final class WebEngineConfigurationNavigationDelegate: NSObject, WKNaviga
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard let engine else { return }
+        engine.finishedMainFrameNavigation(navigation)
         navigationDelegate?.webEngine(engine, didFailNavigation: error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard let engine else { return }
+        engine.finishedMainFrameNavigation(navigation)
         navigationDelegate?.webEngine(engine, didFailNavigation: error)
     }
 }
@@ -874,23 +900,37 @@ extension WebContentBlockerConfiguration {
 
     #if !SKIP
     func augmentedIOSRuleListContent(_ content: String) -> String {
-        Self.augmentedIOSRuleListContent(
+        Self.augmentedIOSRuleList(
             content,
             whitelistedDomains: normalizedWhitelistedDomains,
             popupWhitelistedSourceDomains: normalizedPopupWhitelistedSourceDomains
-        )
+        ).content
     }
 
-    static func augmentedIOSRuleListContent(
+    private static var supportsChildDocumentResourceType: Bool {
+        if #available(iOS 18.6, macOS 15.6, *) { return true }
+        return false
+    }
+
+    static func augmentedIOSRuleList(
         _ content: String,
         whitelistedDomains: [String],
-        popupWhitelistedSourceDomains: [String] = []
-    ) -> String {
-        guard !whitelistedDomains.isEmpty || !popupWhitelistedSourceDomains.isEmpty,
+        popupWhitelistedSourceDomains: [String] = [],
+        allowTopDocument: Bool = false,
+        supportsChildDocument: Bool = supportsChildDocumentResourceType
+    ) -> (content: String, exemptsTopDocument: Bool) {
+        guard allowTopDocument || !whitelistedDomains.isEmpty || !popupWhitelistedSourceDomains.isEmpty,
               let data = content.data(using: .utf8),
               let jsonObject = try? JSONSerialization.jsonObject(with: data),
               var rules = jsonObject as? [[String: Any]] else {
-            return content
+            return (content, false)
+        }
+
+        var exemptsTopDocument = false
+        if allowTopDocument {
+            rules = rules.flatMap {
+                rulesAllowingTopDocument($0, supportsChildDocument: supportsChildDocument, exempted: &exemptsTopDocument)
+            }
         }
 
         if !whitelistedDomains.isEmpty {
@@ -924,10 +964,43 @@ extension WebContentBlockerConfiguration {
         guard JSONSerialization.isValidJSONObject(rules),
               let augmentedData = try? JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys]),
               let augmentedContent = String(data: augmentedData, encoding: .utf8) else {
-            return content
+            return (content, false)
         }
 
-        return augmentedContent
+        return (augmentedContent, exemptsTopDocument)
+    }
+
+    /// Restrict only blocking actions. All other actions and ordering retain their original meaning.
+    private static func rulesAllowingTopDocument(_ rule: [String: Any], supportsChildDocument: Bool,
+                                                 exempted: inout Bool) -> [[String: Any]] {
+        guard (rule["action"] as? [String: Any])?["type"] as? String == "block",
+              var trigger = rule["trigger"] as? [String: Any] else { return [rule] }
+        let contexts = trigger["load-context"] as? [String]
+        if let contexts, !contexts.contains("top-frame") { return [rule] }
+        let types = trigger["resource-type"] as? [String]
+        if let types, !types.contains("document") && !types.contains("top-document") { return [rule] }
+
+        exempted = true
+        // WebKit's "raw" includes fetch, WebSocket and other untyped requests.
+        var subresources = types?.filter { $0 != "document" && $0 != "top-document" }
+            ?? ["image", "style-sheet", "script", "font", "raw", "svg-document", "media", "popup", "ping", "csp-report"]
+        var result: [[String: Any]] = []
+        if types?.contains("document") != false && contexts?.contains("child-frame") != false {
+            if supportsChildDocument {
+                if !subresources.contains("child-document") { subresources.append("child-document") }
+            } else {
+                // Older WebKit needs a separate load-context rule for iframe documents.
+                var child = trigger
+                child["resource-type"] = ["document"]
+                child["load-context"] = ["child-frame"]
+                result.append(rule.merging(["trigger": child]) { _, new in new })
+            }
+        }
+        if !subresources.isEmpty {
+            trigger["resource-type"] = subresources
+            result.append(rule.merging(["trigger": trigger]) { _, new in new })
+        }
+        return result
     }
 
     /// WebKit top-URL conditions are regular expressions, not host globs. Keep exact hosts
@@ -1008,6 +1081,8 @@ public enum WebContentBlockerError: Error, Equatable, LocalizedError {
     private var androidIsPrepared = false
     #else
     private var preparedIOSRuleLists: [WKContentRuleList] = []
+    private var permittedDocumentTask: Task<PreparedContentBlockerRuleLists, Never>?
+
     private var preparedIOSErrors: [WebContentBlockerError] = []
     private var preparedIOSRevision: Int?
     private var iosPreparationTask: (
@@ -1123,6 +1198,7 @@ public enum WebContentBlockerError: Error, Equatable, LocalizedError {
         self.configuration = configuration
         revision += 1
         preparedIOSRevision = nil
+        permittedDocumentTask = nil
         iosPreparationTask = nil
         preparedIOSRuleLists = []
         preparedIOSErrors = []
@@ -1219,6 +1295,30 @@ public enum WebContentBlockerError: Error, Equatable, LocalizedError {
         ).joined(separator: "\n")
     }
     #else
+    /// Each variant retains ordinary subframe and subresource filters. Share its compilation
+    /// across engines, and only swap lists on the controller making the permitted navigation.
+    fileprivate func permittedDocumentLists() async -> [WKContentRuleList]? {
+        let expected = revision
+        if permittedDocumentTask == nil {
+            let config = configuration
+            permittedDocumentTask = Task { @MainActor in
+                await WebContentBlockerStore.prepareRuleLists(from: config.iOSRuleListPaths,
+                    whitelistedDomains: config.normalizedWhitelistedDomains,
+                    popupWhitelistedSourceDomains: config.normalizedPopupWhitelistedSourceDomains,
+                    allowTopDocument: true)
+            }
+        }
+        guard let result = await permittedDocumentTask?.value else { return nil }
+        if expected != revision { return await permittedDocumentLists() }
+        guard result.errors.isEmpty, result.exemptsTopDocument else { return nil }
+        return result.ruleLists
+    }
+
+    fileprivate func swapDocumentRules(_ variant: [WKContentRuleList], allowing: Bool, in controller: WKUserContentController) {
+        for list in (allowing ? preparedIOSRuleLists : variant) { controller.remove(list) }
+        for list in (allowing ? variant : preparedIOSRuleLists) { controller.add(list) }
+    }
+
     fileprivate func installPreparedIOSRuleLists(
         into userContentController: WKUserContentController
     ) async -> [WebContentBlockerError] {
@@ -1613,17 +1713,20 @@ extension WebCookie {
 #endif
 
 #if !SKIP
-/// Forwards WebKit script messages without letting `WKUserContentController` retain its engine.
+/// A popup can share its opener's content controller. Route messages by the sending web view.
 @MainActor
-private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessageHandler {
-    private weak var webEngine: WebEngine?
+private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandler {
+    static let shared = WebEngineScriptMessageRouter()
+    private let owners = NSMapTable<WKWebView, WebEngine>.weakToWeakObjects()
 
-    init(webEngine: WebEngine) {
-        self.webEngine = webEngine
+    func register(_ engine: WebEngine) {
+        owners.setObject(engine, forKey: engine.webView)
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        webEngine?.userContentController(userContentController, didReceive: message)
+        guard let sender = message.webView, let engine = owners.object(forKey: sender),
+              engine.registeredMessageHandlerNames.contains(message.name) else { return }
+        engine.userContentController(userContentController, didReceive: message)
     }
 }
 #endif
@@ -1637,8 +1740,11 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
 /// and evaluate JavaScript.
 @MainActor public class WebEngine : WebObjectBase {
     public let configuration: WebEngineConfiguration
-    /// Stable identity for associating authentication UI with this engine across bridge projections.
-    public let httpAuthenticationIdentity: String = UUID().uuidString
+    /// Identifies this engine across callbacks and native bridge projections.
+    /// Each new engine, including a popup child, gets its own identifier.
+    public let engineIdentity: String = UUID().uuidString
+    /// Returns `engineIdentity` for callers matching an authentication challenge to its owner.
+    public var httpAuthenticationIdentity: String { engineIdentity }
     private let httpAuthenticationRequests = WebHTTPAuthenticationRequests()
 
     /// Cancels pending requests before a new top-level navigation begins.
@@ -1734,7 +1840,6 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     private var configurationNavigationDelegate: WebEngineConfigurationNavigationDelegate?
     private var profileSetupError: WebProfileError?
     private var iosContentBlockerSetupTask: Task<[WebContentBlockerError], Never>?
-    private lazy var weakScriptMessageHandler = WeakWebEngineScriptMessageHandler(webEngine: self)
     #else
     private var profileSetupError: WebProfileError?
     private var androidProfileCookieManager: android.webkit.CookieManager?
@@ -1765,6 +1870,345 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     /// Tracks explicit engine and navigator URL loads, not every page-initiated navigation.
     public var hasPendingURLLoad: Bool { pendingURLLoadID != nil }
     private var pendingURLLoadID: UUID?
+    // SKIP @nobridge
+    var followsUserNavigation = false
+
+    /// The capture listener runs before page click handlers and never grants permission by itself.
+    // SKIP @nobridge
+    static func linkActivationScript(promptKey: String = "") -> String {
+        #if SKIP
+        let save = """
+            prompt("\(promptKey)", JSON.stringify([link.href, location.href, window === top]));
+        """
+        let consume = "if (window === top) globalThis.SkipWebHostURL.postMessage('ready');"
+        #else
+        let save = "activation = {href: link.href, at: performance.now()};"
+        let consume = """
+          globalThis.consumeSkipWebLink = href => {
+            const saved = activation;
+            activation = undefined;
+            return saved?.href === href && performance.now() - saved.at < 1000;
+          };
+        """
+        #endif
+        return """
+        (() => {
+          let activation;
+          addEventListener("click", event => {
+            activation = undefined;
+            if (!event.isTrusted || event.button !== 0 || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            const link = event.composedPath().find(node => node instanceof HTMLAnchorElement && node.hasAttribute("href"));
+            if (!link || link.hasAttribute("download")) return;
+            const target = (link.target || document.querySelector("base[target]")?.target || "_self").toLowerCase();
+            if (target !== "_top" && !(window === top && ["_self", "_parent"].includes(target))) return;
+            \(save)
+          }, true);
+          \(consume)
+        })();
+        """
+    }
+
+    #if SKIP
+    struct AndroidLinkActivation {
+        let href: String
+        let source: String
+        let mainFrame: Bool
+        let elapsed: Int64
+    }
+    var linkActivation: AndroidLinkActivation?
+    private lazy var linkPromptKey = UUID().uuidString
+    private var linkObserver: androidx.webkit.ScriptHandler?
+    private var hostURLFrame: androidx.webkit.JavaScriptReplyProxy?
+
+    func installLinkObserver() {
+        guard linkObserver == nil, configuration.navigationPolicyDelegate != nil,
+              WebViewFeature.isFeatureSupported(WebViewFeature.JS_INJECTION_IN_FRAME_AND_WORLD) else { return }
+        let origins: kotlin.collections.MutableSet<String> = kotlin.collections.HashSet()
+        origins.add("*")
+        let world = WebViewCompat.getExecutionWorld(webView, "SkipWeb.LinkActivation")
+        WebViewCompat.addWebMessageListener(webView, "SkipWebHostURL", origins, world) { _, _, _, mainFrame, reply in
+            if mainFrame { self.hostURLFrame = reply }
+        }
+        linkObserver = WebViewCompat.addJavaScriptOnEvent(webView, Self.linkActivationScript(promptKey: linkPromptKey),
+            WebViewCompat.INJECTION_EVENT_DOCUMENT_START, origins, world)
+    }
+
+    /// Asks Chromium's own URL parser for the exact document exception key. This frame
+    /// belongs to the app's isolated world. An unavailable or retired frame leaves the
+    /// selected URL unchanged; it never grants permission to a different pending load.
+    private func androidHostDocumentURL(_ url: URL) async -> URL {
+        let frame = hostURLFrame
+        guard frame != nil, let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return url }
+        var serialized: String?
+        /* SKIP INSERT:
+        val script = "new URL(" + org.json.JSONObject.quote(url.absoluteString) + ").href"
+        serialized = kotlinx.coroutines.withTimeoutOrNull(500L) {
+            suspendCancellableCoroutine<String?> { result ->
+                frame.executeJavaScript(script, object : androidx.webkit.WebViewOutcomeReceiver<String, androidx.webkit.JavaScriptExecutionException> {
+                    override fun onResult(value: String) {
+                        if (result.isActive) result.resume(org.json.JSONTokener(value).nextValue() as? String)
+                    }
+                    override fun onError(error: androidx.webkit.JavaScriptExecutionException) {
+                        if (result.isActive) result.resume(null)
+                    }
+                })
+            }
+        }
+        */
+        if let serialized, let result = URL(string: serialized) { return result }
+        return url
+    }
+
+    // A synchronous prompt callback runs before WebView decides navigation. Its per-engine
+    // key is injected only into the isolated world and never sent to page scripts.
+    func handleLinkPrompt(_ key: String?, data: String?) -> Bool {
+        guard linkObserver != nil, key == linkPromptKey, let data else { return false }
+        let values = org.json.JSONArray(data)
+        linkActivation = AndroidLinkActivation(href: values.getString(0), source: values.getString(1),
+            mainFrame: values.getBoolean(2), elapsed: android.os.SystemClock.elapsedRealtime())
+        return true
+    }
+    #endif
+
+    /// The last main-document URL this engine observed committing. It is nil before the first observed commit.
+    /// Use this as the source page when evaluating a proposed destination in a navigation delegate decision.
+    public private(set) var committedNavigationURL: URL?
+    // SKIP @nobridge
+    func endMainFrameNavigation(committed url: URL? = nil) {
+        if let url { committedNavigationURL = url }
+        #if !SKIP
+        restoreDocumentRules()
+        provisionalWKNavigation = nil
+        possibleRedirectNavigation = nil
+        authorizedWKNavigation = nil
+        authorizedRedirectURL = nil
+        mainFrameActionURL = nil
+        deferredMainFrameAction = nil
+        pendingHostNavigationURL = nil
+        #endif
+        followsUserNavigation = false
+        #if SKIP
+        androidContentBlockerController.allowedDocumentURL.set(nil)
+        linkActivation = nil
+        #endif
+    }
+
+    #if !SKIP
+    private var pendingHostNavigationURL: URL?
+    private var provisionalWKNavigation: WKNavigation?
+    private var possibleRedirectNavigation: WKNavigation?
+    private var authorizedWKNavigation: WKNavigation?
+    private var authorizedRedirectURL: URL?
+
+    func finishedMainFrameNavigation(_ navigation: WKNavigation?, committed url: URL? = nil) {
+        guard let navigation, navigation === provisionalWKNavigation else { return }
+        // On older WebKit the previous load can fail between the new action and its start.
+        // End the old permission while retaining the new response's pending policy check.
+        let pendingResponse = url == nil ? deferredMainFrameAction : nil
+        endMainFrameNavigation(committed: url)
+        deferredMainFrameAction = pendingResponse
+    }
+
+    /// WebKit supplies the provisional navigation identity on both callbacks, including on iOS 26.
+    func startedMainFrameNavigation(_ navigation: WKNavigation?) {
+        provisionalWKNavigation = navigation
+        possibleRedirectNavigation = nil
+        if deferredMainFrameAction != nil {
+            if authorizedWKNavigation !== navigation {
+                // An overlapping action began a separate load. Its response still needs policy.
+                authorizedWKNavigation = nil
+                followsUserNavigation = false
+                restoreDocumentRules()
+            }
+        } else {
+            authorizedWKNavigation = followsUserNavigation ? navigation : nil
+        }
+        authorizedRedirectURL = nil
+    }
+
+    func receivedServerRedirect(_ navigation: WKNavigation?, url: URL?) {
+        guard let navigation else { return }
+        // Before WebKit 27 the redirect action arrives before this callback. Reassociate
+        // the ongoing load so its commit is recorded even for page-initiated redirects.
+        if navigation === possibleRedirectNavigation, url == mainFrameActionURL {
+            provisionalWKNavigation = navigation
+            possibleRedirectNavigation = nil
+        }
+        if navigation === authorizedWKNavigation { authorizedRedirectURL = url }
+    }
+
+    private var permittedRuleLists: [WKContentRuleList]?
+    private static let ruleControllerViews = NSMapTable<WKUserContentController, NSHashTable<WKWebView>>.weakToStrongObjects()
+    private var sharesRuleController: Bool {
+        let views = Self.ruleControllerViews.object(forKey: webView.configuration.userContentController)
+        return (views?.allObjects.count ?? 0) > 1
+    }
+    private var actionGeneration = 0
+
+    private func restoreDocumentRules() {
+        actionGeneration += 1
+        if let lists = permittedRuleLists {
+            contentBlockerRuntime?.swapDocumentRules(lists, allowing: false, in: webView.configuration.userContentController)
+            permittedRuleLists = nil
+        }
+    }
+
+    private var deferredMainFrameAction: (url: URL, usedDocumentException: Bool)?
+    private var mainFrameActionURL: URL?
+
+    /// Use WebKit 27's public getter even when the app was built with an earlier SDK.
+    @available(iOS 27, macOS 27, *)
+    private static func mainFrameNavigation(of event: NSObject) -> WKNavigation? {
+        event.perform(NSSelectorFromString("mainFrameNavigation"))?.takeUnretainedValue() as? WKNavigation
+    }
+
+    /// WebKit serializes HTTP URLs before delivering them to the delegate. Use its own
+    /// parser for spellings that differ, in a world where page scripts cannot replace it.
+    private func matchesHostCommand(_ target: URL) async -> Bool {
+        guard let selected = pendingHostNavigationURL else { return false }
+        if selected.absoluteString == target.absoluteString { return true }
+        let matches = try? await webView.callAsyncJavaScript(
+            "return new URL(selected).href === destination",
+            arguments: ["selected": selected.absoluteString, "destination": target.absoluteString],
+            in: nil, contentWorld: .world(name: "SkipWeb.LinkActivation"))
+        return matches as? Bool == true
+    }
+
+    /// Verifies link activation inside a content world the page cannot write to.
+    /// Reading in the initiating frame also handles a child anchor targeting the top window.
+    func iosMainFrameDecision(_ action: WKNavigationAction) async -> SkipWebNavigationActionPolicy {
+        guard configuration.navigationPolicyDelegate != nil, action.targetFrame?.isMainFrame == true,
+              let target = action.request.url else { return .performDefaultHandling }
+        actionGeneration += 1
+        let generation = actionGeneration
+        var origin = WebMainFrameNavigationOrigin.page
+        if await matchesHostCommand(target) {
+            origin = .hostCommand
+        } else if #available(iOS 27, macOS 27, *), let nav = Self.mainFrameNavigation(of: action),
+           nav === authorizedWKNavigation, followsUserNavigation {
+            origin = .redirectOfUserNavigation
+        } else if followsUserNavigation, authorizedRedirectURL == target {
+            origin = .redirectOfUserNavigation
+        } else if action.navigationType == .linkActivated {
+            let activated = try? await webView.callAsyncJavaScript(
+                "return globalThis.consumeSkipWebLink?.(destination) === true",
+                arguments: ["destination": target.absoluteString], in: action.sourceFrame,
+                contentWorld: .world(name: "SkipWeb.LinkActivation"))
+            if activated as? Bool == true { origin = .confirmedLink }
+        }
+        guard generation == actionGeneration else { return .cancel }
+        if #unavailable(iOS 27, macOS 27), target.scheme == "http" || target.scheme == "https",
+           origin == .page, pendingHostNavigationURL == nil,
+           followsUserNavigation, authorizedWKNavigation != nil {
+            // WebKit 26 calls action policy before reporting the server redirect. Let WebKit
+            // identify the provisional load, then decide at response policy, before commit.
+            deferredMainFrameAction = (target, permittedRuleLists != nil)
+            return .allow
+        }
+        deferredMainFrameAction = nil
+        authorizedRedirectURL = nil
+        pendingHostNavigationURL = nil
+        let decision = mainFrameDecision(for: target, origin: origin)
+        mainFrameActionURL = target
+        if #available(iOS 27, macOS 27, *) {
+            provisionalWKNavigation = Self.mainFrameNavigation(of: action)
+            authorizedWKNavigation = followsUserNavigation ? provisionalWKNavigation : nil
+        } else if origin != .redirectOfUserNavigation {
+            possibleRedirectNavigation = provisionalWKNavigation
+            provisionalWKNavigation = nil
+        }
+        if decision == .allowWithContentBlockingException {
+            if !sharesRuleController, permittedRuleLists == nil, let runtime = contentBlockerRuntime,
+               !runtime.configuration.iOSRuleListPaths.isEmpty, let lists = await runtime.permittedDocumentLists() {
+                guard generation == actionGeneration else { return .cancel }
+                guard !sharesRuleController else { return decision }
+                runtime.swapDocumentRules(lists, allowing: true, in: webView.configuration.userContentController)
+                permittedRuleLists = lists
+            }
+        } else {
+            restoreDocumentRules()
+        }
+        return decision
+    }
+
+    enum MainFrameResponsePolicy {
+        case allow, cancelCurrent, cancelSuperseded
+    }
+
+    /// WebKit can deliver the final HTTP redirect at response policy without another action.
+    /// Only cancellation of the current navigation ends its loading state.
+    func mainFrameResponsePolicy(_ response: WKNavigationResponse, shouldOverride: (URL) -> Bool) -> MainFrameResponsePolicy {
+        guard let delegate = configuration.navigationPolicyDelegate, response.isForMainFrame,
+              let target = response.response.url, let initial = deferredMainFrameAction?.url ?? mainFrameActionURL,
+              deferredMainFrameAction != nil || target != initial else { return .allow }
+        var confirmed = authorizedWKNavigation != nil && authorizedRedirectURL == target
+        if #available(iOS 27, macOS 27, *), let navigation = Self.mainFrameNavigation(of: response) {
+            guard navigation === provisionalWKNavigation else { return .cancelSuperseded }
+            confirmed = navigation === authorizedWKNavigation
+        }
+        let usedDocumentException = deferredMainFrameAction?.usedDocumentException == true || permittedRuleLists != nil
+        deferredMainFrameAction = nil
+        guard target.scheme == "http" || target.scheme == "https" else { return .allow }
+        let origin: WebMainFrameNavigationOrigin = confirmed ? .redirectOfUserNavigation : .page
+        let decision = delegate.webEngine(self, decidePolicyFor: SkipWebNavigationResponse(url: target, origin: origin))
+        updateUserNavigation(origin: origin, decision: decision)
+        switch decision {
+        case .cancel:
+            break
+        case .performDefaultHandling:
+            // At response time WebKit cannot rerun the original content rules on this request.
+            let overridden = shouldOverride(target)
+            guard usedDocumentException || overridden else { return .allow }
+        case .allow:
+            guard usedDocumentException else { return .allow }
+        case .allowWithContentBlockingException:
+            return .allow
+        }
+        endMainFrameNavigation()
+        return .cancelCurrent
+    }
+    #endif
+
+    /// A host load may bypass Android's URL override callback; evaluate it before loadUrl.
+    // SKIP @nobridge
+    @discardableResult
+    func prepareHostNavigation(_ target: URL?, userSelected: Bool = true) -> Bool {
+        guard let target else { return true }
+        endMainFrameNavigation()
+        let scheme = target.scheme?.lowercased()
+        guard configuration.navigationPolicyDelegate != nil,
+              scheme == "http" || scheme == "https" else { return true }
+        #if SKIP
+        let decision = mainFrameDecision(for: target, origin: userSelected ? .hostCommand : .page)
+        if decision == .cancel { return false }
+        androidContentBlockerController.allowedDocumentURL.set(
+            decision == .allowWithContentBlockingException ? target.absoluteString : nil
+        )
+        #else
+        pendingHostNavigationURL = userSelected ? target : nil
+        #endif
+        return true
+    }
+
+    // SKIP @nobridge
+    func mainFrameDecision(for target: URL, origin: WebMainFrameNavigationOrigin) -> SkipWebNavigationActionPolicy {
+        let scheme = target.scheme?.lowercased()
+        guard let delegate = configuration.navigationPolicyDelegate,
+              scheme == "http" || scheme == "https" else {
+            followsUserNavigation = false
+            return .performDefaultHandling
+        }
+        let decision = delegate.webEngine(self, decidePolicyFor: SkipWebNavigationAction(url: target, origin: origin))
+        updateUserNavigation(origin: origin, decision: decision)
+        return decision
+    }
+
+    // SKIP @nobridge
+    private func updateUserNavigation(origin: WebMainFrameNavigationOrigin, decision: SkipWebNavigationActionPolicy) {
+        followsUserNavigation = origin != .page && (decision == .allow || decision == .allowWithContentBlockingException)
+    }
+
     private var persistentOwnershipEnded = false
     private var nativeViewRetired = false
     private static var profileEngines: [WeakContentBlockerEngine] = []
@@ -1832,14 +2276,14 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     private var scheduledLoad: Task<Void, Never>?
 
     /// Reserves navigation before scheduling, including before a synchronous bridge call returns.
-    func scheduleLoad(url: URL) {
+    func scheduleLoad(url: URL, userSelected: Bool = false) {
         guard !persistentOwnershipEnded else { return }
         if scheduledLoad != nil { stopLoading() }
         let requestID = reserveURLLoad()
         scheduledLoad = Task { @MainActor [weak self] in
             guard let self, !Task.isCancelled else { return }
             do {
-                try await self.load(url: url, requestID: requestID)
+                try await self.load(url: url, requestID: requestID, userSelected: userSelected)
             } catch {
                 if !Task.isCancelled {
                     logger.error("load URL failed: \(url.absoluteString), error: \(String(describing: error))")
@@ -1931,6 +2375,20 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
 
         super.init()
         Self.profileEngines = Self.profileEngines.filter { $0.engine != nil }
+        #if !SKIP
+        // Popup configurations can share the opener's controller, including native handlers and
+        // rules supplied outside SkipWeb. Keep the ordinary rules installed for all its owners.
+        let controller = self.webView.configuration.userContentController
+        let views = Self.ruleControllerViews.object(forKey: controller) ?? .weakObjects()
+        views.add(self.webView)
+        Self.ruleControllerViews.setObject(views, forKey: controller)
+        if sharesRuleController {
+            for reference in Self.profileEngines {
+                if let owner = reference.engine, owner.permittedRuleLists != nil,
+                   owner.webView.configuration.userContentController === controller { owner.restoreDocumentRules() }
+            }
+        }
+        #endif
         Self.profileEngines.append(WeakContentBlockerEngine(self))
 
         contentBlockerRuntime?.attach(self)
@@ -1951,10 +2409,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
               configuration.navigationDelegate != nil || configuration.desktopWebsiteForURL != nil || configuration.httpAuthenticationHandler != nil else {
             return
         }
-        let adapter = WebEngineConfigurationNavigationDelegate(
-            engine: self,
-            navigationDelegate: configuration.navigationDelegate
-        )
+        let adapter = WebEngineConfigurationNavigationDelegate(engine: self)
         configurationNavigationDelegate = adapter
         webView.navigationDelegate = adapter
     }
@@ -1967,12 +2422,13 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
             return
         }
         #if !SKIP
-        runAfterIOSContentBlockerSetupIfNeeded { [webView] in
+        runAfterIOSContentBlockerSetupIfNeeded { [weak self, webView] in
+            self?.prepareHostNavigation(webView.url)
             webView.reload()
         }
         #else
         #if SKIP
-        prepareAndroidContentBlockersForPendingMainFrameNavigation(targetURL: url)
+        guard prepareAndroidContentBlockersForPendingMainFrameNavigation(targetURL: url) else { return }
         #endif
         webView.reload()
         #endif
@@ -1980,6 +2436,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
 
     /// Cancels scheduled and in-flight navigation, resolving a waiting load with cancellation.
     public func stopLoading() {
+        endMainFrameNavigation()
         cancelHTTPAuthenticationRequests()
         pendingURLLoadID = nil
         scheduledLoad?.cancel()
@@ -2005,6 +2462,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
             return
         }
         #if !SKIP
+        prepareHostNavigation(item.item.url)
         webView.go(to: item.item)
         #else
         // Android `WebView` has no direct equivalent of `go(to:)`. Locate
@@ -2029,6 +2487,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
             if let url = URL(string: targetURL) { prepareWebsiteMode(for: url) }
             let steps = targetIndex - currentIndex
             if webView.canGoBackOrForward(steps) {
+                guard prepareHostNavigation(URL(string: targetURL)) else { return }
                 webView.goBackOrForward(steps)
             }
         }
@@ -2041,13 +2500,14 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
             return
         }
         #if !SKIP
-        runAfterIOSContentBlockerSetupIfNeeded { [webView] in
+        runAfterIOSContentBlockerSetupIfNeeded { [weak self, webView] in
+            self?.prepareHostNavigation(webView.backForwardList.backItem?.url)
             webView.goBack()
         }
         #else
         #if SKIP
         if let targetURL = pendingHistoryNavigationURL(offset: -1) { prepareWebsiteMode(for: targetURL) }
-        prepareAndroidContentBlockersForPendingMainFrameNavigation(targetURL: pendingHistoryNavigationURL(offset: -1))
+        guard prepareAndroidContentBlockersForPendingMainFrameNavigation(targetURL: pendingHistoryNavigationURL(offset: -1)) else { return }
         #endif
         webView.goBack()
         #endif
@@ -2059,13 +2519,14 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
             return
         }
         #if !SKIP
-        runAfterIOSContentBlockerSetupIfNeeded { [webView] in
+        runAfterIOSContentBlockerSetupIfNeeded { [weak self, webView] in
+            self?.prepareHostNavigation(webView.backForwardList.forwardItem?.url)
             webView.goForward()
         }
         #else
         #if SKIP
         if let targetURL = pendingHistoryNavigationURL(offset: 1) { prepareWebsiteMode(for: targetURL) }
-        prepareAndroidContentBlockersForPendingMainFrameNavigation(targetURL: pendingHistoryNavigationURL(offset: 1))
+        guard prepareAndroidContentBlockersForPendingMainFrameNavigation(targetURL: pendingHistoryNavigationURL(offset: 1)) else { return }
         #endif
         webView.goForward()
         #endif
@@ -2085,11 +2546,11 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     }
 
     #if SKIP
-    private func prepareAndroidContentBlockersForPendingMainFrameNavigation(targetURL: URL?) {
-        guard let targetURL else {
-            return
-        }
+    private func prepareAndroidContentBlockersForPendingMainFrameNavigation(targetURL: URL?) -> Bool {
+        guard let targetURL else { return true }
+        guard prepareHostNavigation(targetURL) else { return false }
         androidContentBlockerController.prepare(for: targetURL, in: webView)
+        return true
     }
 
     private func pendingHistoryNavigationURL(offset: Int) -> URL? {
@@ -2315,6 +2776,8 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         reloadLiveWebView: Bool
     ) async -> [WebContentBlockerError] {
         #if !SKIP
+        // A menu change updates the rule snapshot while the same action may still be awaiting it.
+        permittedRuleLists = nil
         let userContentController = webView.configuration.userContentController
         userContentController.removeAllContentRuleLists()
         iosContentBlockerSetupTask = nil
@@ -3108,7 +3571,7 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     }
 
     /// Completes only its own reservation; an older load must not clear a replacement's state.
-    private func load(url: URL, requestID: UUID) async throws {
+    private func load(url: URL, requestID: UUID, userSelected: Bool = false) async throws {
         defer {
             if pendingURLLoadID == requestID { pendingURLLoadID = nil }
         }
@@ -3117,6 +3580,12 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         try Task.checkCancellation()
         if persistentOwnershipEnded || pendingURLLoadID != requestID { throw CancellationError() }
         try throwProfileSetupErrorIfNeeded()
+        #if SKIP
+        let policyURL = userSelected ? await androidHostDocumentURL(url) : url
+        try Task.checkCancellation()
+        guard !persistentOwnershipEnded, pendingURLLoadID == requestID,
+              prepareHostNavigation(policyURL, userSelected: userSelected) else { throw CancellationError() }
+        #endif
         prepareWebsiteMode(for: url)
         let urlString = url.absoluteString
         logger.info("load URL=\(urlString) webView: \(self.description)")
@@ -3127,6 +3596,9 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
         #endif
         try Task.checkCancellation()
         if persistentOwnershipEnded || pendingURLLoadID != requestID { throw CancellationError() }
+        #if !SKIP
+        prepareHostNavigation(url, userSelected: userSelected)
+        #endif
         try await awaitPageLoaded {
             #if SKIP
             webView.loadUrl(urlString ?? "about:blank")
@@ -4117,23 +4589,40 @@ private final class WeakWebEngineScriptMessageHandler: NSObject, WKScriptMessage
     public func refreshMessageHandlers() {
         let userContentController = webView.configuration.userContentController
         let systemMessageHandlers = configuration.capturesConsoleOutput ? Self.systemMessageHandlers : []
-        for messageHandlerName in systemMessageHandlers + Array(configuration.allRegisteredMessageHandlerNames) {
+        let names = Set(systemMessageHandlers).union(configuration.allRegisteredMessageHandlerNames)
+        let router = WebEngineScriptMessageRouter.shared
+        router.register(self)
+        for messageHandlerName in names {
             // Sometimes we reuse an underlying WKWebView for a new SwiftUI component.
             userContentController.removeScriptMessageHandler(forName: messageHandlerName, contentWorld: .page)
-            userContentController.add(weakScriptMessageHandler, contentWorld: .page, name: messageHandlerName)
-            registeredMessageHandlerNames.insert(messageHandlerName)
+            userContentController.add(router, contentWorld: .page, name: messageHandlerName)
         }
-        for missing in registeredMessageHandlerNames.subtracting(Set(systemMessageHandlers).union(configuration.allRegisteredMessageHandlerNames)) {
-            userContentController.removeScriptMessageHandler(forName: missing, contentWorld: .page)
-            registeredMessageHandlerNames.remove(missing)
+        for missing in registeredMessageHandlerNames.subtracting(names) {
+            let usedBySibling = Self.profileEngines.contains { reference in
+                guard let owner = reference.engine, owner !== self else { return false }
+                return owner.webView.configuration.userContentController === userContentController
+                    && owner.registeredMessageHandlerNames.contains(missing)
+            }
+            if !usedBySibling { userContentController.removeScriptMessageHandler(forName: missing, contentWorld: .page) }
         }
+        registeredMessageHandlerNames = names
     }
     
     @MainActor
     public func updateUserScripts() {
         let userContentController = webView.configuration.userContentController
         let systemScripts = configuration.capturesConsoleOutput ? WebViewUserScript.systemScripts : []
-        let allScripts = systemScripts + configuration.userScripts
+        var allScripts = systemScripts + configuration.userScripts
+        // A mirrored popup can rebuild the same controller's scripts as its opener.
+        let needsLinkObserver = Self.profileEngines.contains { reference in
+            guard let owner = reference.engine else { return false }
+            return owner.configuration.navigationPolicyDelegate != nil
+                && owner.webView.configuration.userContentController === userContentController
+        }
+        if needsLinkObserver {
+            allScripts.append(WebViewUserScript(source: Self.linkActivationScript(), injectionTime: .atDocumentStart,
+                forMainFrameOnly: false, world: .world(name: "SkipWeb.LinkActivation")))
+        }
         if userContentController.userScripts.sorted(by: { $0.source > $1.source }) != allScripts.map({ $0.webKitUserScript }).sorted(by: { $0.source > $1.source }) {
             userContentController.removeAllUserScripts()
             for script in allScripts {
@@ -4256,6 +4745,9 @@ final class AndroidContentBlockerController {
     var runtime: WebContentBlockerRuntime?
     private var preparedPageURL: String?
     private var navigationSnapshot: AndroidCosmeticNavigationSnapshot?
+    // The request interceptor runs off the UI thread. Only the exact authorized document
+    // may consume this exemption; iframe and subresource requests always use regular rules.
+    let allowedDocumentURL = java.util.concurrent.atomic.AtomicReference<String?>(nil)
     private var pendingMainDocumentSnapshotURL: URL?
     private var lifecycleCSS: [String] = []
     private let documentStartStyleID = "__skipweb_content_blockers_document_start"
@@ -4351,6 +4843,9 @@ final class AndroidContentBlockerController {
 
     func intercept(_ request: android.webkit.WebResourceRequest) -> android.webkit.WebResourceResponse? {
         guard let runtime, let requestURL = URL(string: request.url.toString()) else {
+            return nil
+        }
+        if request.isForMainFrame, allowedDocumentURL.get() == requestURL.absoluteString {
             return nil
         }
         let headers = WebEngine.androidRequestHeaders(from: request)
@@ -4563,6 +5058,7 @@ final class AndroidEngineWebViewClient : android.webkit.WebViewClient {
 
     override func onPageCommitVisible(view: PlatformWebView, url: String) {
         logger.log("onPageCommitVisible: \(url)")
+        if view.url == url { engine?.endMainFrameNavigation(committed: URL(string: url)) }
         logViewportProbe(stage: "commit-visible", view: view, url: url)
         engine?.androidContentBlockerController.recoverIfNeeded(for: url, in: view)
         engine?.androidContentBlockerController.injectIfNeeded(into: view)
@@ -4631,6 +5127,7 @@ final class AndroidEngineWebViewClient : android.webkit.WebViewClient {
     }
 
     override func onReceivedError(view: PlatformWebView, request: android.webkit.WebResourceRequest, error: android.webkit.WebResourceError) {
+        if request.isForMainFrame { engine?.endMainFrameNavigation() }
         logger.log("onReceivedError: \(error)")
         embeddedNavigationClient?.onReceivedError(view, request, error)
         let loadError = WebLoadError(msg: String(error.description), code: error.errorCode)
@@ -4730,11 +5227,25 @@ final class AndroidEngineWebViewClient : android.webkit.WebViewClient {
             "shouldOverrideUrlLoading source=\(currentPageURL?.absoluteString ?? "<nil>") target=\(request.url) mainFrame=\(request.isForMainFrame) redirect=\(String(describing: isRedirect)) gesture=\(request.hasGesture())"
         )
         let mainFrameURL = request.isForMainFrame ? URL(string: request.url.toString()) : nil
+        var useURLOverrides = true
         if let engine, let url = mainFrameURL {
-            if engine.androidContentBlockerController.shouldBlockMainFrameNavigation(
+            let tap = engine.linkActivation
+            engine.linkActivation = nil
+            let link = request.hasGesture() && tap?.href == url.absoluteString &&
+                (tap?.mainFrame == false || tap?.source == currentPageURL?.absoluteString) &&
+                android.os.SystemClock.elapsedRealtime() - (tap?.elapsed ?? 0) <= 1000
+            let origin: WebMainFrameNavigationOrigin = isRedirect == true && engine.followsUserNavigation
+                ? .redirectOfUserNavigation : (link ? .confirmedLink : .page)
+            let decision = engine.mainFrameDecision(for: url, origin: origin)
+            useURLOverrides = decision == .performDefaultHandling
+            let exemptDocument = decision == .allowWithContentBlockingException
+            engine.androidContentBlockerController.allowedDocumentURL.set(exemptDocument ? url.absoluteString : nil)
+            if decision == .cancel { return true }
+            if !exemptDocument && engine.androidContentBlockerController.shouldBlockMainFrameNavigation(
                 request,
                 currentPageURL: currentPageURL
             ) {
+                engine.endMainFrameNavigation()
                 logger.info(
                     "Android blocker cancelled main-frame navigation source=\(currentPageURL?.absoluteString ?? "<nil>") target=\(url.absoluteString) redirect=\(String(describing: isRedirect)) gesture=\(request.hasGesture())"
                 )
@@ -4744,15 +5255,15 @@ final class AndroidEngineWebViewClient : android.webkit.WebViewClient {
             }
             engine.androidContentBlockerController.prepare(for: url, in: view)
         }
-        if embeddedNavigationClient?.shouldOverrideUrlLoading(view, request) == true {
+        if useURLOverrides && embeddedNavigationClient?.shouldOverrideUrlLoading(view, request) == true {
             return true
         }
-        if let engine, let url = mainFrameURL {
+        if useURLOverrides, let engine, let url = mainFrameURL {
             if engine.androidNavigationDelegate?.webEngine(engine, shouldOverrideURLLoading: url) == true {
                 return true
             }
         }
-        if legacyNavigationDelegate?.shouldOverrideUrlLoading(view, request) == true { return true }
+        if useURLOverrides && legacyNavigationDelegate?.shouldOverrideUrlLoading(view, request) == true { return true }
         if let engine, let url = mainFrameURL,
            let desktop = engine.configuration.desktopWebsiteForURL?(url),
            desktop != engine.isDesktopWebsite, request.method == "GET" {
@@ -4869,7 +5380,11 @@ extension WebEngineConfigurationNavigationDelegate: PageLoadNavigationForwarding
         _ webView: PlatformWebView,
         decidePolicyFor navigationResponse: NavigationResponse
     ) async -> NavigationResponsePolicy {
-        .allow
+        guard let engine else { return .allow }
+        let policy = engine.mainFrameResponsePolicy(navigationResponse) { url in
+            navigationDelegate?.webEngine(engine, shouldOverrideURLLoading: url) ?? false
+        }
+        return policy == .allow ? .allow : .cancel
     }
 
     func consumePageLoadPolicyCancellationSuppression() -> Bool {
@@ -4961,6 +5476,10 @@ fileprivate class PageLoadDelegate : WebEngineDelegate {
 
     @MainActor func webView(_ webView: PlatformWebView, didStartProvisionalNavigation navigation: WebNavigation!) {
         (forwardingDelegate as? (any PageLoadNavigationForwarding))?.webView(webView, didStartProvisionalNavigation: navigation)
+    }
+
+    @MainActor func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        (forwardingDelegate as? WKNavigationDelegate)?.webView?(webView, didReceiveServerRedirectForProvisionalNavigation: navigation)
     }
 
     @MainActor func webView(_ webView: PlatformWebView, didCommit navigation: WebNavigation!) {
@@ -5286,6 +5805,51 @@ public struct WebContextMenuAction {
     }
 }
 
+/// How the engine classified an HTTP or HTTPS navigation in the current tab.
+public enum WebMainFrameNavigationOrigin: String, Sendable {
+    /// The engine could not verify a user action. Includes scripted navigation and ordinary `load(url:)` calls.
+    case page
+    /// The destination matches a user-selected host load, a reload, or a history command issued by the host.
+    case hostCommand
+    /// A trusted click on an anchor targeted the main frame and matched this destination.
+    case confirmedLink
+    /// The engine recognized a server redirect in a verified user navigation that the delegate allowed.
+    case redirectOfUserNavigation
+}
+
+/// A proposed HTTP(S) navigation targeting the main frame of the current web view.
+public struct SkipWebNavigationAction: Sendable {
+    public let url: URL
+    public let origin: WebMainFrameNavigationOrigin
+
+    public init(url: URL, origin: WebMainFrameNavigationOrigin) {
+        self.url = url
+        self.origin = origin
+    }
+}
+
+/// A main-frame destination WebKit can first identify at response time.
+public struct SkipWebNavigationResponse: Sendable {
+    public let url: URL
+    public let origin: WebMainFrameNavigationOrigin
+
+    public init(url: URL, origin: WebMainFrameNavigationOrigin) {
+        self.url = url
+        self.origin = origin
+    }
+}
+
+public enum SkipWebNavigationActionPolicy: String, Sendable {
+    /// Continue with the configured content rules.
+    case allow
+    /// Stop this request or prevent this response from committing.
+    case cancel
+    /// Request a content-blocking exception for this main document. Iframes and subresources keep their usual filtering.
+    case allowWithContentBlockingException
+    /// Defer to the existing URL override and ordinary content rules. Both delegate methods default to this.
+    case performDefaultHandling
+}
+
 @Observable public class WebEngineConfiguration {
     public var javaScriptEnabled: Bool
     public var javaScriptCanOpenWindowsAutomatically: Bool
@@ -5335,13 +5899,17 @@ public struct WebContextMenuAction {
     /// to the platform. Returning no actions displays no custom menu.
     public var linkContextMenuActions: ((URL) -> [WebContextMenuAction])? = nil
     public var uiDelegate: (any SkipWebUIDelegate)?
-    /// Receives main-frame navigation decisions and lifecycle events on the main actor.
-    ///
-    /// On Android this is the engine's application navigation delegate. On Apple platforms it is
-    /// installed while an engine is detached, so it can observe the first navigation of a popup
-    /// before that engine is mounted in a ``WebView``. A mounted Apple `WebView` uses its
-    /// coordinator, state, and initializer callbacks instead.
-    public var navigationDelegate: (any SkipWebNavigationDelegate)?
+    /// Receives same-tab HTTP(S) navigation decisions on the main actor. A mounted view supplies its own delegate.
+    /// Android also reports page lifecycle events here. A mounted Apple view reports those through its coordinator.
+    public var navigationDelegate: (any SkipWebNavigationDelegate)? {
+        didSet { usesInheritedNavigationDelegate = false }
+    }
+
+    // Mirrored children retain existing lifecycle and URL override forwarding until a child owner is assigned.
+    var usesInheritedNavigationDelegate = false
+    var navigationPolicyDelegate: (any SkipWebNavigationDelegate)? {
+        usesInheritedNavigationDelegate ? nil : navigationDelegate
+    }
 
     /// Receives HTTP authentication requests. Without a handler, requests are cancelled.
     /// Retained requests must be answered with credentials or cancellation on the UI thread.
@@ -5460,6 +6028,7 @@ public struct WebContextMenuAction {
     /// so popup children reuse prepared rules and receive later runtime reapplications.
     /// It initially shares the parent's script-message delegate. When the child is mounted,
     /// the mounted `WebView` configuration supplies the child's current delegate instead.
+    /// A mirrored child receives policy decisions after its owner explicitly assigns a navigation delegate.
     @MainActor
     public func popupChildMirroredConfiguration() -> WebEngineConfiguration {
         let copy = WebEngineConfiguration(
@@ -5485,6 +6054,7 @@ public struct WebContextMenuAction {
             capturesConsoleOutput: capturesConsoleOutput,
             contentBlockerRuntime: resolvedContentBlockerRuntime()
         )
+        copy.usesInheritedNavigationDelegate = true
         copy.httpAuthenticationHandler = httpAuthenticationHandler
         copy.desktopWebsiteForURL = desktopWebsiteForURL
         copy.linkContextMenuActions = linkContextMenuActions
@@ -5632,6 +6202,7 @@ public struct WebContextMenuAction {
 
 #if !SKIP
 struct PreparedContentBlockerRuleLists {
+    var exemptsTopDocument = false
     let ruleLists: [WKContentRuleList]
     let errors: [WebContentBlockerError]
 }
@@ -5662,10 +6233,10 @@ struct WebContentBlockerDiagnostics: Equatable {
     }
 
     static func augmentedRuleListContent(_ content: String, whitelistedDomains: [String]) -> String {
-        WebContentBlockerConfiguration.augmentedIOSRuleListContent(
+        WebContentBlockerConfiguration.augmentedIOSRuleList(
             content,
             whitelistedDomains: WebContentBlockerConfiguration.normalizedWhitelistedDomains(from: whitelistedDomains)
-        )
+        ).content
     }
 
     static func augmentedRuleListContent(
@@ -5673,11 +6244,11 @@ struct WebContentBlockerDiagnostics: Equatable {
         whitelistedDomains: [String],
         popupWhitelistedSourceDomains: [String]
     ) -> String {
-        WebContentBlockerConfiguration.augmentedIOSRuleListContent(
+        WebContentBlockerConfiguration.augmentedIOSRuleList(
             content,
             whitelistedDomains: WebContentBlockerConfiguration.normalizedWhitelistedDomains(from: whitelistedDomains),
             popupWhitelistedSourceDomains: WebContentBlockerConfiguration.normalizedWhitelistedDomains(from: popupWhitelistedSourceDomains)
-        )
+        ).content
     }
 }
 
@@ -5703,8 +6274,10 @@ fileprivate enum WebContentBlockerStore {
     static func prepareRuleLists(
         from sourcePaths: [String],
         whitelistedDomains: [String],
-        popupWhitelistedSourceDomains: [String] = []
+        popupWhitelistedSourceDomains: [String] = [],
+        allowTopDocument: Bool = false
     ) async -> PreparedContentBlockerRuleLists {
+        var exemptsTopDocument = false
         var ruleLists: [WKContentRuleList] = []
         var errors: [WebContentBlockerError] = []
 
@@ -5721,7 +6294,8 @@ fileprivate enum WebContentBlockerStore {
             return PreparedContentBlockerRuleLists(ruleLists: [], errors: errors)
         }
 
-        var metadata = loadMetadata(errors: &errors)
+        let metadataName = allowTopDocument ? "permitted-document.json" : metadataFileName
+        var metadata = loadMetadata(named: metadataName, errors: &errors)
         let previousIdentifiersBySourcePath = metadata.identifiersBySourcePath
         var nextIdentifiersBySourcePath: [String: String] = [:]
         var staleIdentifiers = Set(previousIdentifiersBySourcePath.values)
@@ -5741,16 +6315,19 @@ fileprivate enum WebContentBlockerStore {
                 continue
             }
 
-            let augmentedContent = WebContentBlockerConfiguration.augmentedIOSRuleListContent(
+            let augmented = WebContentBlockerConfiguration.augmentedIOSRuleList(
                 content,
                 whitelistedDomains: normalizedWhitelistedDomains,
-                popupWhitelistedSourceDomains: normalizedPopupWhitelistedSourceDomains
+                popupWhitelistedSourceDomains: normalizedPopupWhitelistedSourceDomains,
+                allowTopDocument: allowTopDocument
             )
+            if augmented.exemptsTopDocument { exemptsTopDocument = true }
+            let augmentedContent = augmented.content
             if isEmptyRuleListContent(augmentedContent) {
                 continue
             }
             let augmentedContentData = Data(augmentedContent.utf8)
-            let identifier = ruleListIdentifier(for: sourcePath, contentData: augmentedContentData)
+            let identifier = (allowTopDocument ? "permitted." : "") + ruleListIdentifier(for: sourcePath, contentData: augmentedContentData)
             nextIdentifiersBySourcePath[sourcePath] = identifier
             staleIdentifiers.remove(identifier)
 
@@ -5772,10 +6349,10 @@ fileprivate enum WebContentBlockerStore {
         }
 
         metadata.identifiersBySourcePath = nextIdentifiersBySourcePath
-        saveMetadata(metadata, errors: &errors)
+        saveMetadata(metadata, named: metadataName, errors: &errors)
         diagnostics.errors = errors
 
-        return PreparedContentBlockerRuleLists(ruleLists: ruleLists, errors: errors)
+        return PreparedContentBlockerRuleLists(exemptsTopDocument: exemptsTopDocument, ruleLists: ruleLists, errors: errors)
     }
 
     static func recordInstallation(count: Int) {
@@ -5847,12 +6424,12 @@ fileprivate enum WebContentBlockerStore {
             .appendingPathComponent("ContentBlockers", isDirectory: true)
     }
 
-    private static func metadataURL() -> URL? {
-        resolvedBaseDirectoryURL()?.appendingPathComponent(metadataFileName)
+    private static func metadataURL(_ name: String) -> URL? {
+        resolvedBaseDirectoryURL()?.appendingPathComponent(name)
     }
 
-    private static func loadMetadata(errors: inout [WebContentBlockerError]) -> Metadata {
-        guard let metadataURL = metadataURL() else {
+    private static func loadMetadata(named name: String, errors: inout [WebContentBlockerError]) -> Metadata {
+        guard let metadataURL = metadataURL(name) else {
             return Metadata(version: metadataVersion)
         }
 
@@ -5868,8 +6445,8 @@ fileprivate enum WebContentBlockerStore {
         }
     }
 
-    private static func saveMetadata(_ metadata: Metadata, errors: inout [WebContentBlockerError]) {
-        guard let metadataURL = metadataURL() else {
+    private static func saveMetadata(_ metadata: Metadata, named name: String, errors: inout [WebContentBlockerError]) {
+        guard let metadataURL = metadataURL(name) else {
             errors.append(.metadataWriteFailed("Missing metadata path"))
             return
         }

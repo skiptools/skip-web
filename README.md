@@ -344,6 +344,65 @@ Navigation APIs:
 
 - `load(url:)` is fire-and-forget and logs load failures.
 - `loadOrThrow(url:)` is async/throwing and should be used when callers need explicit error handling (including `WebProfileError` preflight failures).
+- Use `navigator.loadUserSelectedURL(bookmarkURL)` when the user picks a bookmark or submits an address in your UI. It schedules a load and marks that exact destination as a host command. For automatic loads, use `load(url:)`.
+
+### Main-frame navigation policy
+
+Set `WebEngineConfiguration.navigationDelegate` to decide which HTTP or HTTPS documents may open in the current tab. SkipWeb calls the delegate synchronously on the main actor. Each decision describes the destination and its origin. Read `engine.committedNavigationURL` for the last observed main-document commit, or `nil` before the first commit. Use `engine.engineIdentity` to identify the tab across native bridge projections.
+
+For example, a reader can grant a document-blocking exception to a user who opens a documentation link. The reader checks the destination again on each reported redirect.
+
+```swift
+@MainActor
+final class ReaderNavigationDelegate: SkipWebNavigationDelegate {
+    func webEngine(_ engine: WebEngine, decidePolicyFor action: SkipWebNavigationAction) -> SkipWebNavigationActionPolicy {
+        decision(for: action.url, origin: action.origin)
+    }
+
+    func webEngine(_ engine: WebEngine, decidePolicyFor response: SkipWebNavigationResponse) -> SkipWebNavigationActionPolicy {
+        decision(for: response.url, origin: response.origin)
+    }
+
+    private func decision(for url: URL, origin: WebMainFrameNavigationOrigin) -> SkipWebNavigationActionPolicy {
+        if url.host == "docs.example.org", origin != .page {
+            return .allowWithContentBlockingException
+        }
+        return .allow
+    }
+}
+
+let config = WebEngineConfiguration(navigationDelegate: ReaderNavigationDelegate())
+```
+
+| Which navigations reach the delegate? | Apple WebKit | Android WebView |
+| --- | --- | --- |
+| Same-tab HTTP(S) main-frame action | Loads, links, page navigations, history, reloads and form submissions that WebKit presents for a decision. The **target** determines whether a link in a child frame qualifies. | SkipWeb checks host loads, reloads and history commands. It checks links, page navigations and redirects that WebView reports to `shouldOverrideUrlLoading`. Android omits page-initiated POSTs. |
+| Destination first identified at response time | The response overload decides a destination that WebKit could not identify at action time, including a final redirect. The server may already have received the request. A cancellation prevents commit. On iOS 27+ the action can carry the navigation identity. | Android supplies action decisions only. |
+| Subframe targets, subresources and non-HTTP(S) URLs | Outside both overloads. | Outside both overloads. |
+
+New windows use the [window delegate](SkipWebUIDelegate.md). A detached popup can have its own navigation delegate. A mirrored child uses legacy forwarding until assigned a delegate for its own decisions. Mounting the view binds decisions to its current owner. [WebKit navigation identity](https://developer.apple.com/documentation/webkit/wknavigationaction/mainframenavigation) · [Android navigation callback](https://developer.android.com/reference/android/webkit/WebViewClient#shouldOverrideUrlLoading(android.webkit.WebView,%20android.webkit.WebResourceRequest))
+
+| `WebMainFrameNavigationOrigin` | What the engine observed |
+| --- | --- |
+| `.page` | No verified user action for this destination. Includes an automatic `load(url:)`, a script, and a click the engine could not verify. |
+| `.hostCommand` | The destination matches `loadUserSelectedURL(_:)` or a host-issued reload or history command. |
+| `.confirmedLink` | A trusted, unmodified primary click followed an anchor to this exact address in the main frame. Android reports `.page` when the provider lacks isolated-world verification. |
+| `.redirectOfUserNavigation` | A recognized server redirect in a verified user navigation the delegate allowed. Each reported destination gets its own decision. Tracking ends on commit, failure, cancellation or stop. |
+
+For example, WebKit reports a user-selected `HTTPS://Example.org:443` as `https://example.org/`. SkipWeb still reports `.hostCommand` for that request. Paths retain their case, so a command for `/Watch` grants no permission to open `/watch`.
+
+On Android, SkipWeb uses Chromium’s spelling of the selected URL for the document-blocking exception when a live main frame supports isolated JavaScript. Before that frame is available, it uses the URL supplied by the host.
+
+| `SkipWebNavigationActionPolicy` | Effect |
+| --- | --- |
+| `.allow` | Continue with ordinary content rules. The delegate has answered, so SkipWeb skips the older URL override callbacks. |
+| `.cancel` | Cancel the proposed action or prevent the response from committing. |
+| `.allowWithContentBlockingException` | Request a document-blocking exception for this destination. Child frames, subresources and cosmetic rules keep their usual filtering. A scripted navigation retains its `.page` origin. |
+| `.performDefaultHandling` | Use the existing URL overrides and ordinary content rules. Both delegate methods default to this for existing conformers. |
+
+#### Implementation tradeoffs
+
+WebKit cannot reapply a document rule after the request has been sent. If SkipWeb relaxed document rules for the request and the response delegate returns `.allow`, SkipWeb cancels the commit. Returning `.allowWithContentBlockingException` accepts that response. With `.performDefaultHandling`, SkipWeb consults the existing URL override and applies the same rule. Rule lists containing only cosmetic or subresource rules do not trigger this cancellation. [Document exceptions and shared controllers](SkipWebContentBlockers.md#main-document-exceptions)
 
 ### Download detection
 
@@ -797,8 +856,8 @@ loading delegates. Other authentication methods use WebKit's default handling.
 On Android it uses `onReceivedHttpAuthRequest`; that callback does not expose the
 authentication scheme. Missing handlers cancel HTTP authentication requests.
 Popup configurations inherit the handler but pass the actual child engine.
-`httpAuthenticationIdentity` is stable across native bridge projections and can
-be used to select the correct prompt owner.
+`httpAuthenticationIdentity` returns the same value as `engineIdentity`. Use either
+identifier to select the correct prompt owner across native bridge projections.
 
 Requests are cancelled when loading stops, replacement navigation starts, or a
 persistent engine is removed. User cancellation suppresses the same protection
