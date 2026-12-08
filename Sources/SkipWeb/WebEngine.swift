@@ -5193,6 +5193,7 @@ final class AndroidEngineWebViewClient : android.webkit.WebViewClient {
 
     override func onRenderProcessGone(view: PlatformWebView, detail: android.webkit.RenderProcessGoneDetail) -> Bool {
         logger.log("onRenderProcessGone: \(detail)")
+        config?.androidRendererExitObserver?(detail.didCrash(), detail.rendererPriorityAtExit())
         let embeddedHandled = embeddedNavigationClient?.onRenderProcessGone(view, detail) ?? false
         let legacyHandled = legacyNavigationDelegate?.onRenderProcessGone(view, detail) ?? false
         return embeddedHandled || legacyHandled
@@ -5947,6 +5948,15 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
     /// Retained requests must be answered with credentials or cancellation on the UI thread.
     public var httpAuthenticationHandler: ((WebEngine, WebHTTPAuthenticationChallenge) -> Void)?
 
+    /// Observes an Android renderer exit on the UI thread before recovery delegates run.
+    ///
+    /// The first argument is `true` for a renderer crash and `false` for a system kill.
+    /// The second is Android's renderer priority at exit: 0 (waived), 1 (bound), or 2 (important).
+    /// This observation does not handle the exit, change the native callback's return value,
+    /// or make the affected WebView reusable. It is not called on Apple platforms or when
+    /// the app process dies without receiving Android's renderer-exit callback.
+    public var androidRendererExitObserver: ((Bool, Int) -> Void)? = nil
+
     /// Optional content-blocker configuration applied to engines created from this configuration.
     ///
     /// This compatibility property creates an implicit runtime. After changing the value, call
@@ -6089,6 +6099,7 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
         )
         copy.usesInheritedNavigationDelegate = true
         copy.httpAuthenticationHandler = httpAuthenticationHandler
+        copy.androidRendererExitObserver = androidRendererExitObserver
         copy.desktopWebsiteForURL = desktopWebsiteForURL
         copy.linkContextMenuActions = linkContextMenuActions
         #if SKIP
