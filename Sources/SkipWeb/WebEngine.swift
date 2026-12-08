@@ -5891,11 +5891,12 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
     public var isScrollEnabled: Bool
     public var pageZoom: CGFloat
     public var isOpaque: Bool
+    /// The mobile user agent. Leave this nil to use the platform WebView default.
     public var customUserAgent: String?
     /// Optional main-frame presentation policy, called on the UI thread before navigation.
     /// Desktop uses a Safari identity on iOS and the installed Chromium major on Android.
-    /// Returning false restores mobile settings and customUserAgent when supplied; otherwise
-    /// Android uses a mobile Chrome identity and iOS uses its platform default.
+    /// Returning false restores the mobile viewport and the configured `customUserAgent`
+    /// or the platform default. Android also restores its original user-agent metadata when supported.
     public var desktopWebsiteForURL: ((URL) -> Bool)?
     public var profile: WebProfile
     public var userScripts: [WebViewUserScript]

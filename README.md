@@ -832,11 +832,10 @@ use this policy; iframe navigations do not change the enclosing engine.
 Desktop mode uses macOS Safari identity and desktop content mode on iOS. Android derives the
 Chromium major from the installed WebView (provider version is the fallback), uses a Linux Chrome
 identity, enables wide viewport/overview and configures Linux/non-mobile user-agent metadata when
-supported. Mobile mode restores the original viewport. On Android, absent an explicit
-`customUserAgent`, it uses mobile Chrome branding with the installed Chromium major, actual
-Android release and device model. Supported client hints match that identity, including Chrome
-and Chromium brands, Android platform and mobile status; native hardware hints are preserved.
-Explicit mobile agents retain their original metadata. iOS mobile identity remains unchanged.
+supported. Mobile mode restores the original viewport and uses the platform's default WebView
+user-agent unless `customUserAgent` is supplied. Android also restores its original user-agent
+metadata, including after returning from desktop mode; it does not substitute mobile Chrome
+branding or version information. Explicit mobile agents retain their original metadata.
 No JavaScript navigator replacement is installed.
 
 Android mode-changing GET navigations are cancelled and scheduled after the navigation callback,

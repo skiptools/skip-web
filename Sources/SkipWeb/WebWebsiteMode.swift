@@ -33,11 +33,10 @@ import androidx.webkit.WebViewFeature
             mobileOverview = settings.loadWithOverviewMode
             if supportsMetadata { mobileMetadata = WebSettingsCompat.getUserAgentMetadata(settings) }
         }
-        let defaultAgent = android.webkit.WebSettings.getDefaultUserAgent(engine.webView.context)
-        let providerVersion = android.webkit.WebView.getCurrentWebViewPackage()?.versionName
-        let chromiumMajor = Self.chromiumMajor(defaultAgent: defaultAgent, providerVersion: providerVersion)
         if desktop {
-            guard let major = chromiumMajor else { return false }
+            let defaultAgent = android.webkit.WebSettings.getDefaultUserAgent(engine.webView.context)
+            let providerVersion = android.webkit.WebView.getCurrentWebViewPackage()?.versionName
+            guard let major = Self.chromiumMajor(defaultAgent: defaultAgent, providerVersion: providerVersion) else { return false }
             settings.setUserAgentString(Self.chromeDesktopAgent(major: major))
             settings.setUseWideViewPort(true)
             settings.setLoadWithOverviewMode(true)
@@ -52,20 +51,10 @@ import androidx.webkit.WebViewFeature
                 WebSettingsCompat.setUserAgentMetadata(settings, metadata)
             }
         } else {
-            if engine.configuration.customUserAgent == nil, let major = chromiumMajor {
-                let androidVersion = android.os.Build.VERSION.RELEASE
-                let model = android.os.Build.MODEL
-                settings.setUserAgentString(Self.chromeMobileAgent(major: major, androidVersion: androidVersion, model: model))
-                if supportsMetadata, let mobileMetadata {
-                    WebSettingsCompat.setUserAgentMetadata(settings, Self.chromeMobileMetadata(
-                        base: mobileMetadata, major: major, androidVersion: androidVersion, model: model))
-                }
-            } else {
-                // Explicit overrides and an unknown engine version retain the original configuration.
-                settings.setUserAgentString(engine.configuration.customUserAgent)
-                if supportsMetadata, let mobileMetadata {
-                    WebSettingsCompat.setUserAgentMetadata(settings, mobileMetadata)
-                }
+            // A nil agent restores WebView's system default, including its version and branding.
+            settings.setUserAgentString(engine.configuration.customUserAgent)
+            if supportsMetadata, let mobileMetadata {
+                WebSettingsCompat.setUserAgentMetadata(settings, mobileMetadata)
             }
             settings.setUseWideViewPort(mobileWideViewport)
             settings.setLoadWithOverviewMode(mobileOverview)
@@ -83,25 +72,6 @@ import androidx.webkit.WebViewFeature
     static func chromeDesktopAgent(major: String) -> String {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/\(major).0.0.0 Safari/537.36"
     }
-
-    /// Advertises mobile Chrome using the installed engine and actual Android device identity.
-    static func chromeMobileAgent(major: String, androidVersion: String, model: String) -> String {
-        "Mozilla/5.0 (Linux; Android \(androidVersion); \(model)) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/\(major).0.0.0 Mobile Safari/537.36"
-    }
-
-    #if SKIP
-    /// Keeps native hardware hints while replacing WebView branding and aligning the mobile identity.
-    static func chromeMobileMetadata(base: UserAgentMetadata, major: String, androidVersion: String, model: String) -> UserAgentMetadata {
-        let brands = java.util.ArrayList<UserAgentMetadata.BrandVersion>()
-        brands.add(UserAgentMetadata.BrandVersion.Builder().setBrand("Chromium")
-            .setMajorVersion(major).setFullVersion("\(major).0.0.0").build())
-        brands.add(UserAgentMetadata.BrandVersion.Builder().setBrand("Google Chrome")
-            .setMajorVersion(major).setFullVersion("\(major).0.0.0").build())
-        return UserAgentMetadata.Builder(base).setBrandVersionList(brands)
-            .setFullVersion("\(major).0.0.0").setPlatform("Android")
-            .setPlatformVersion(androidVersion).setModel(model).setMobile(true).build()
-    }
-    #endif
 
     /// Uses the installed engine's version, never a hard-coded Chromium version.
     static func chromiumMajor(defaultAgent: String, providerVersion: String?) -> String? {
