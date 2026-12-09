@@ -3629,7 +3629,8 @@ private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandl
         #endif
         try await awaitPageLoaded {
             #if SKIP
-            webView.loadUrl(urlString ?? "about:blank")
+            let assetURLString = WebURLUtilities.androidAssetURL(for: url)?.absoluteString
+            webView.loadUrl(assetURLString ?? urlString ?? "about:blank")
             #else
             if url.isFileURL {
                 webView.loadFileURL(url, allowingReadAccessTo: url)
