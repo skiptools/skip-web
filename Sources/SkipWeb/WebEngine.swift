@@ -1851,6 +1851,9 @@ private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandl
     private lazy var androidInternalWebViewClient = AndroidEngineWebViewClient(engine: self)
     private var androidEmbeddedNavigationClient: android.webkit.WebViewClient?
     private var androidLegacyNavigationDelegate: WebEngineDelegate?
+    /// Routes a child's native close notification without making the opener own its children.
+    var androidPopupOpener: WeakReference<SkipWebChromeClient>?
+    private var destroyPopupOnDetach = false
     private var androidPendingPageLoadCallbacks: [UUID: (Result<Void, Error>) -> Void] = [:]
     private var androidScriptMessageFacadeHandler: ScriptHandler?
     private var androidUserScriptHandlers: [ScriptHandler] = []
@@ -2263,7 +2266,31 @@ private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandl
     }
 
     #if SKIP
-    /// Idempotent teardown shared by explicit profile retirement and persistent-cache eviction.
+    /// Permanently closes this Android popup child and cancels its pending navigation.
+    ///
+    /// Call on the main thread when discarding the child, including one rejected before
+    /// it was displayed. If the child is mounted, remove it from the UI so it can detach.
+    /// SkipWeb destroys the native view on the main thread after detachment.
+    /// Repeated calls are safe. A closed child cannot be reused.
+    public func closeAndroidPopup() {
+        guard !persistentOwnershipEnded else { return }
+        androidPopupOpener = nil
+        endPersistentOwnership()
+        destroyPopupOnDetach = true
+        if !webView.isAttachedToWindow { scheduleClosedPopupDestruction() }
+    }
+
+    /// Leaves framework navigation and detach callbacks before destroying the child.
+    fileprivate func scheduleClosedPopupDestruction() {
+        guard destroyPopupOnDetach else { return }
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            if !self.nativeViewRetired && !self.webView.isAttachedToWindow {
+                self.destroyNativeView()
+            }
+        }
+    }
+
+    /// Idempotent teardown shared by profile retirement, popup closure and persistent-cache eviction.
     func destroyNativeView() {
         if nativeViewRetired { return }
         nativeViewRetired = true
@@ -2437,6 +2464,7 @@ private final class WebEngineScriptMessageRouter: NSObject, WKScriptMessageHandl
     /// Cancels scheduled and in-flight navigation, resolving a waiting load with cancellation.
     public func stopLoading() {
         endMainFrameNavigation()
+        guard !nativeViewRetired else { return }
         cancelHTTPAuthenticationRequests()
         pendingURLLoadID = nil
         scheduledLoad?.cancel()
@@ -4721,6 +4749,7 @@ private final class AndroidLinkMenuAttachmentListener: android.view.View.OnAttac
 
     override func onViewDetachedFromWindow(view: android.view.View) {
         engine?.linkMenuGeneration += 1
+        engine?.scheduleClosedPopupDestruction()
     }
 }
 
@@ -5164,6 +5193,7 @@ final class AndroidEngineWebViewClient : android.webkit.WebViewClient {
 
     override func onRenderProcessGone(view: PlatformWebView, detail: android.webkit.RenderProcessGoneDetail) -> Bool {
         logger.log("onRenderProcessGone: \(detail)")
+        config?.androidRendererExitObserver?(detail.didCrash(), detail.rendererPriorityAtExit())
         let embeddedHandled = embeddedNavigationClient?.onRenderProcessGone(view, detail) ?? false
         let legacyHandled = legacyNavigationDelegate?.onRenderProcessGone(view, detail) ?? false
         return embeddedHandled || legacyHandled
@@ -5774,7 +5804,9 @@ public protocol SkipWebUIDelegate: AnyObject {
     ///
     /// Platform behavior:
     /// - iOS: invoked from `WKUIDelegate.webViewDidClose(_:)`.
-    /// - Android: invoked from `WebChromeClient.onCloseWindow`.
+    /// - Android: invoked from `WebChromeClient.onCloseWindow` when no
+    ///   `androidCloseWindowHandler` is set. Remove the child from the UI and call
+    ///   `closeAndroidPopup()` when discarding it.
     func webViewDidClose(_ webView: WebView, child: WebEngine)
 }
 
@@ -5860,11 +5892,12 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
     public var isScrollEnabled: Bool
     public var pageZoom: CGFloat
     public var isOpaque: Bool
+    /// The mobile user agent. Leave this nil to use the platform WebView default.
     public var customUserAgent: String?
     /// Optional main-frame presentation policy, called on the UI thread before navigation.
     /// Desktop uses a Safari identity on iOS and the installed Chromium major on Android.
-    /// Returning false restores mobile settings and customUserAgent when supplied; otherwise
-    /// Android uses a mobile Chrome identity and iOS uses its platform default.
+    /// Returning false restores the mobile viewport and the configured `customUserAgent`
+    /// or the platform default. Android also restores its original user-agent metadata when supported.
     public var desktopWebsiteForURL: ((URL) -> Bool)?
     public var profile: WebProfile
     public var userScripts: [WebViewUserScript]
@@ -5915,6 +5948,15 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
     /// Retained requests must be answered with credentials or cancellation on the UI thread.
     public var httpAuthenticationHandler: ((WebEngine, WebHTTPAuthenticationChallenge) -> Void)?
 
+    /// Observes an Android renderer exit on the UI thread before recovery delegates run.
+    ///
+    /// The first argument is `true` for a renderer crash and `false` for a system kill.
+    /// The second is Android's renderer priority at exit: 0 (waived), 1 (bound), or 2 (important).
+    /// This observation does not handle the exit, change the native callback's return value,
+    /// or make the affected WebView reusable. It is not called on Apple platforms or when
+    /// the app process dies without receiving Android's renderer-exit callback.
+    public var androidRendererExitObserver: ((Bool, Int) -> Void)? = nil
+
     /// Optional content-blocker configuration applied to engines created from this configuration.
     ///
     /// This compatibility property creates an implicit runtime. After changing the value, call
@@ -5949,7 +5991,8 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
     /// Think of it as the Android popup hook that runs before `SkipWebUIDelegate`:
     /// return a child `WebEngine` to allow popup creation, or `nil` to deny it.
     public var androidCreateWindowHandler: ((WebView, WebWindowRequest, AndroidCreateWindowParams) -> WebEngine?)?
-    /// Optional Android-only callback for popup child-window closure events.
+    /// Handles a page's request to close an Android popup in place of the UI delegate.
+    /// Remove the child from the UI and call its `closeAndroidPopup()` when discarding it.
     public var androidCloseWindowHandler: ((WebView, WebEngine) -> Void)?
     #endif
 
@@ -6056,6 +6099,7 @@ public enum SkipWebNavigationActionPolicy: String, Sendable {
         )
         copy.usesInheritedNavigationDelegate = true
         copy.httpAuthenticationHandler = httpAuthenticationHandler
+        copy.androidRendererExitObserver = androidRendererExitObserver
         copy.desktopWebsiteForURL = desktopWebsiteForURL
         copy.linkContextMenuActions = linkContextMenuActions
         #if SKIP

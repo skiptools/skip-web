@@ -30,6 +30,23 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
     }
 
     @Test
+    fun testOwnerClosingDetachedChildDestroysItOnce() {
+        val popup = composeRule.runOnIdle { PopupFixture() }
+        try {
+            composeRule.runOnIdle {
+                popup.childEngine.closeAndroidPopup()
+                popup.childEngine.closeAndroidPopup()
+            }
+            composeRule.runOnIdle {
+                org.junit.Assert.assertEquals(1, popup.childView.destroyCount)
+                popup.assertParentUnchanged()
+            }
+        } finally {
+            composeRule.runOnIdle { popup.close() }
+        }
+    }
+
+    @Test
     fun testPopupDownloadIsForwardedWithoutChangingParentLoadingState() {
         composeRule.runOnIdle {
             val popup = PopupFixture()
@@ -87,12 +104,26 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
                 org.junit.Assert.assertTrue(client.shouldOverrideUrlLoading(popup.childView, Request(target)))
                 org.junit.Assert.assertEquals(listOf("committed", "finished", target), mountedEvents)
                 org.junit.Assert.assertEquals(priorChildEvents, popup.childEvents)
+                val closed = mutableListOf<WebEngine>()
+                popup.parentEngine.configuration.androidCloseWindowHandler = { _, child -> closed.add(child); Unit }
+                val chrome = popup.childView.webChromeClient!!
+                chrome.onCloseWindow(popup.childView)
+                chrome.onCloseWindow(popup.childView)
+                org.junit.Assert.assertEquals(listOf(popup.childEngine), closed)
+                popup.childEngine.closeAndroidPopup()
+                org.junit.Assert.assertEquals(0, popup.childView.destroyCount)
                 popup.assertParentUnchanged()
                 org.junit.Assert.assertEquals(emptyList<String>(), popup.parentEvents)
             }
         } finally {
             composeRule.runOnIdle { visible.value = false }
-            composeRule.runOnIdle { popup.close() }
+            composeRule.runOnIdle {
+                try {
+                    org.junit.Assert.assertEquals(1, popup.childView.destroyCount)
+                } finally {
+                    popup.close()
+                }
+            }
         }
     }
 
@@ -227,6 +258,11 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
     }
 
     private class PopupPlatformView(context: android.content.Context): android.webkit.WebView(context) {
+        var destroyCount = 0
+        override fun destroy() {
+            destroyCount += 1
+            super.destroy()
+        }
         var documentURL = "about:blank"
         var documentTitle = "about:blank"
         var recordedDownloadListener: android.webkit.DownloadListener? = null
@@ -285,6 +321,7 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
                 }
             )
             val chrome = SkipWebChromeClient(webView = owner, webEngine = parentEngine)
+            parentEngine.webView.webChromeClient = chrome
             val transport = parentEngine.webView.WebViewTransport()
             val message = android.os.Message.obtain(android.os.Handler(android.os.Looper.getMainLooper()))
             message.obj = transport
@@ -303,7 +340,7 @@ final class AndroidPopupStateIsolationTests: XCTestCase {
         }
 
         fun close() {
-            childView.destroy()
+            if (childView.destroyCount == 0) childView.destroy()
             parentEngine.webView.destroy()
         }
     }

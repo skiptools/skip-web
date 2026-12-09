@@ -104,6 +104,21 @@ let config = WebEngineConfiguration(
 
 `messageHandlers` is still accepted for source compatibility, but it is deprecated. Prefer `scriptMessageHandlerNames` plus `scriptMessageDelegate` for new code.
 
+For Android renderer-exit diagnostics, set an observer on the configuration:
+
+```swift
+config.androidRendererExitObserver = { didCrash, priorityAtExit in
+    // Record diagnostics while the app process is still alive.
+}
+```
+
+The observer runs on the UI thread before the existing Android recovery delegates.
+`didCrash` distinguishes a renderer crash from a system kill; priority is Android's
+raw value: 0 (waived), 1 (bound), or 2 (important). Popup configurations inherit the
+observer. It does not handle the exit or change the native callback's return value.
+The affected WebView remains unusable, and unhandled exits can still terminate the
+app. Apple platforms do not invoke this Android-only observation.
+
 `WebViewState.url` is the preferred typed URL state. `pageURL` is still present for source compatibility, but is deprecated:
 
 ```swift
@@ -676,6 +691,10 @@ Callbacks are platform-agnostic, but invocation source differs:
 | `webView(_:createWebViewWith:platformContext:)` | Called from `WKUIDelegate.createWebViewWith` | Called from `WebChromeClient.onCreateWindow` |
 | `webViewDidClose(_:child:)` | Called from `WKUIDelegate.webViewDidClose` | Called from `WebChromeClient.onCloseWindow` |
 
+On Android, call `child.closeAndroidPopup()` when you permanently discard a popup.
+If it is displayed, remove it from the UI so SkipWeb can destroy the native view after it
+detaches. See [closing an Android popup](SkipWebUIDelegate.md#closing-an-android-popup).
+
 `WebWindowRequest.targetURL` may be `nil` on Android during `onCreateWindow`.
 `PlatformCreateWindowContext` aliases `WebKitCreateWindowParams` on iOS and `AndroidCreateWindowParams` on Android.
 
@@ -828,11 +847,10 @@ use this policy; iframe navigations do not change the enclosing engine.
 Desktop mode uses macOS Safari identity and desktop content mode on iOS. Android derives the
 Chromium major from the installed WebView (provider version is the fallback), uses a Linux Chrome
 identity, enables wide viewport/overview and configures Linux/non-mobile user-agent metadata when
-supported. Mobile mode restores the original viewport. On Android, absent an explicit
-`customUserAgent`, it uses mobile Chrome branding with the installed Chromium major, actual
-Android release and device model. Supported client hints match that identity, including Chrome
-and Chromium brands, Android platform and mobile status; native hardware hints are preserved.
-Explicit mobile agents retain their original metadata. iOS mobile identity remains unchanged.
+supported. Mobile mode restores the original viewport and uses the platform's default WebView
+user-agent unless `customUserAgent` is supplied. Android also restores its original user-agent
+metadata, including after returning from desktop mode; it does not substitute mobile Chrome
+branding or version information. Explicit mobile agents retain their original metadata.
 No JavaScript navigator replacement is installed.
 
 Android mode-changing GET navigations are cancelled and scheduled after the navigation callback,
