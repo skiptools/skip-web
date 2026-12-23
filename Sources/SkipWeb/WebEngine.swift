@@ -5473,7 +5473,7 @@ fileprivate class PageLoadDelegate : WebEngineDelegate {
 
     @MainActor func webView(_ webView: PlatformWebView, didFinish navigation: WebNavigation!) {
         (forwardingDelegate as? (any PageLoadNavigationForwarding))?.webView(webView, didFinish: navigation)
-        logger.info("webView: \(webView) didFinish: \(navigation!)")
+        logger.info("webView: \(webView) didFinish: \(navigation?.description ?? "nil")")
         if self.callbackInvoked { return }
         callbackInvoked = true
         self.callback(.success(()))
@@ -5498,7 +5498,7 @@ fileprivate class PageLoadDelegate : WebEngineDelegate {
     #else
     @MainActor func webView(_ webView: PlatformWebView, didFail navigation: WebNavigation!, withError error: Error) {
         (forwardingDelegate as? (any PageLoadNavigationForwarding))?.webView(webView, didFail: navigation, withError: error)
-        logger.info("webView: \(webView) didFail: \(navigation!) error: \(error)")
+        logger.info("webView: \(webView) didFail: \(navigation?.description ?? "nil") error: \(error)")
         if self.callbackInvoked { return }
         callbackInvoked = true
         self.callback(.failure(error))
@@ -5527,7 +5527,7 @@ fileprivate class PageLoadDelegate : WebEngineDelegate {
         }
 
         (forwardingDelegate as? (any PageLoadNavigationForwarding))?.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
-        logger.info("webView: \(webView) didFailProvisionalNavigation: \(navigation!) error: \(error)")
+        logger.info("webView: \(webView) didFailProvisionalNavigation: \(navigation?.description ?? "nil") error: \(error)")
         if self.callbackInvoked { return }
         callbackInvoked = true
         self.callback(.failure(error))
