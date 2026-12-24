@@ -919,11 +919,27 @@ extension WebContentBlockerConfiguration {
         allowTopDocument: Bool = false,
         supportsChildDocument: Bool = supportsChildDocumentResourceType
     ) -> (content: String, exemptsTopDocument: Bool) {
+        guard let result = augmentedIOSRuleList(
+            Data(content.utf8), whitelistedDomains: whitelistedDomains,
+            popupWhitelistedSourceDomains: popupWhitelistedSourceDomains,
+            allowTopDocument: allowTopDocument, supportsChildDocument: supportsChildDocument
+        ) else { return (content, false) }
+        return (String(decoding: result.data, as: UTF8.self), result.exemptsTopDocument)
+    }
+
+    /// Reuse the file bytes for parsing and the serialized bytes for the cache key.
+    /// A nil result leaves the original list unchanged for WebKit to validate.
+    fileprivate static func augmentedIOSRuleList(
+        _ data: Data,
+        whitelistedDomains: [String],
+        popupWhitelistedSourceDomains: [String],
+        allowTopDocument: Bool,
+        supportsChildDocument: Bool = supportsChildDocumentResourceType
+    ) -> (data: Data, exemptsTopDocument: Bool)? {
         guard allowTopDocument || !whitelistedDomains.isEmpty || !popupWhitelistedSourceDomains.isEmpty,
-              let data = content.data(using: .utf8),
               let jsonObject = try? JSONSerialization.jsonObject(with: data),
               var rules = jsonObject as? [[String: Any]] else {
-            return (content, false)
+            return nil
         }
 
         var exemptsTopDocument = false
@@ -962,12 +978,11 @@ extension WebContentBlockerConfiguration {
         }
 
         guard JSONSerialization.isValidJSONObject(rules),
-              let augmentedData = try? JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys]),
-              let augmentedContent = String(data: augmentedData, encoding: .utf8) else {
-            return (content, false)
+              let augmentedData = try? JSONSerialization.data(withJSONObject: rules, options: [.sortedKeys]) else {
+            return nil
         }
 
-        return (augmentedContent, exemptsTopDocument)
+        return (augmentedData, exemptsTopDocument)
     }
 
     /// Restrict only blocking actions. All other actions and ordering retain their original meaning.
@@ -5473,7 +5488,7 @@ fileprivate class PageLoadDelegate : WebEngineDelegate {
 
     @MainActor func webView(_ webView: PlatformWebView, didFinish navigation: WebNavigation!) {
         (forwardingDelegate as? (any PageLoadNavigationForwarding))?.webView(webView, didFinish: navigation)
-        logger.info("webView: \(webView) didFinish: \(navigation!)")
+        logger.info("webView: \(webView) didFinish: \(navigation?.description ?? "nil")")
         if self.callbackInvoked { return }
         callbackInvoked = true
         self.callback(.success(()))
@@ -5498,7 +5513,7 @@ fileprivate class PageLoadDelegate : WebEngineDelegate {
     #else
     @MainActor func webView(_ webView: PlatformWebView, didFail navigation: WebNavigation!, withError error: Error) {
         (forwardingDelegate as? (any PageLoadNavigationForwarding))?.webView(webView, didFail: navigation, withError: error)
-        logger.info("webView: \(webView) didFail: \(navigation!) error: \(error)")
+        logger.info("webView: \(webView) didFail: \(navigation?.description ?? "nil") error: \(error)")
         if self.callbackInvoked { return }
         callbackInvoked = true
         self.callback(.failure(error))
@@ -5527,7 +5542,7 @@ fileprivate class PageLoadDelegate : WebEngineDelegate {
         }
 
         (forwardingDelegate as? (any PageLoadNavigationForwarding))?.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
-        logger.info("webView: \(webView) didFailProvisionalNavigation: \(navigation!) error: \(error)")
+        logger.info("webView: \(webView) didFailProvisionalNavigation: \(navigation?.description ?? "nil") error: \(error)")
         if self.callbackInvoked { return }
         callbackInvoked = true
         self.callback(.failure(error))
@@ -6354,24 +6369,30 @@ fileprivate enum WebContentBlockerStore {
                 continue
             }
 
-            guard let content = String(data: fileData, encoding: .utf8) else {
+            guard var content = String(data: fileData, encoding: .utf8) else {
                 errors.append(.fileEncodingFailed(path: sourcePath))
                 continue
             }
 
-            let augmented = WebContentBlockerConfiguration.augmentedIOSRuleList(
-                content,
-                whitelistedDomains: normalizedWhitelistedDomains,
-                popupWhitelistedSourceDomains: normalizedPopupWhitelistedSourceDomains,
-                allowTopDocument: allowTopDocument
-            )
-            if augmented.exemptsTopDocument { exemptsTopDocument = true }
-            let augmentedContent = augmented.content
-            if isEmptyRuleListContent(augmentedContent) {
+            // String(data:encoding:) strips a UTF-8 BOM. Hash and parse exactly what WebKit sees.
+            let sourceData = fileData.count == content.utf8.count ? fileData : Data(content.utf8)
+            // Release Foundation's temporary JSON objects before processing the next file.
+            let augmented = autoreleasepool {
+                WebContentBlockerConfiguration.augmentedIOSRuleList(
+                    sourceData,
+                    whitelistedDomains: normalizedWhitelistedDomains,
+                    popupWhitelistedSourceDomains: normalizedPopupWhitelistedSourceDomains,
+                    allowTopDocument: allowTopDocument
+                )
+            }
+            if augmented?.exemptsTopDocument == true { exemptsTopDocument = true }
+            let augmentedContentData = augmented?.data ?? sourceData
+            if isEmptyRuleListContent(augmentedContentData) {
                 continue
             }
-            let augmentedContentData = Data(augmentedContent.utf8)
             let identifier = (allowTopDocument ? "permitted." : "") + ruleListIdentifier(for: sourcePath, contentData: augmentedContentData)
+            // Keep only the final text across the asynchronous cache lookup.
+            if let augmented { content = String(decoding: augmented.data, as: UTF8.self) }
             nextIdentifiersBySourcePath[sourcePath] = identifier
             staleIdentifiers.remove(identifier)
 
@@ -6381,7 +6402,7 @@ fileprivate enum WebContentBlockerStore {
                 continue
             }
 
-            if let compiledRuleList = await compileRuleList(identifier: identifier, content: augmentedContent, sourcePath: sourcePath, in: store, errors: &errors) {
+            if let compiledRuleList = await compileRuleList(identifier: identifier, content: content, sourcePath: sourcePath, in: store, errors: &errors) {
                 ruleLists.append(compiledRuleList)
                 diagnostics.compiledIdentifiers.append(identifier)
             }
@@ -6428,8 +6449,9 @@ fileprivate enum WebContentBlockerStore {
         "skipweb.content-blocker.\(hexString(Insecure.SHA1.hash(data: Data(sourcePath.utf8)))).\(hexString(SHA256.hash(data: contentData)))"
     }
 
-    private static func isEmptyRuleListContent(_ content: String) -> Bool {
-        guard let data = content.data(using: .utf8),
+    private static func isEmptyRuleListContent(_ data: Data) -> Bool {
+        // An empty JSON array cannot contain an object. Avoid parsing every rule just to check for [].
+        guard !data.contains(UInt8(ascii: "{")),
               let jsonObject = try? JSONSerialization.jsonObject(with: data),
               let rules = jsonObject as? [Any] else {
             return false

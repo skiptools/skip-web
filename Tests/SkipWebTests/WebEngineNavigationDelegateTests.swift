@@ -49,6 +49,42 @@ final class WebEngineNavigationDelegateTests: XCTestCase {
     }
 
     @MainActor
+    func testPageLoadCompletesWithoutNavigationObject() async throws {
+        let delegate = RecordingNavigationDelegate()
+        let engine = WebEngine(configuration: WebEngineConfiguration(navigationDelegate: delegate))
+        let view = engine.webView
+
+        try await engine.awaitPageLoaded {
+            view.navigationDelegate?.webView?(view, didFinish: nil)
+        }
+        XCTAssertEqual(delegate.events, ["finished"])
+    }
+
+    @MainActor
+    func testPageLoadPropagatesErrorsWithoutNavigationObject() async throws {
+        let delegate = RecordingNavigationDelegate()
+        let engine = WebEngine(configuration: WebEngineConfiguration(navigationDelegate: delegate))
+        let view = engine.webView
+        let error = URLError(.timedOut)
+
+        for provisional in [true, false] {
+            do {
+                try await engine.awaitPageLoaded {
+                    if provisional {
+                        view.navigationDelegate?.webView?(view, didFailProvisionalNavigation: nil, withError: error)
+                    } else {
+                        view.navigationDelegate?.webView?(view, didFail: nil, withError: error)
+                    }
+                }
+                XCTFail("Expected the load to fail")
+            } catch let failure as URLError {
+                XCTAssertEqual(failure.code, error.code)
+            }
+        }
+        XCTAssertEqual(delegate.events, ["failed", "failed"])
+    }
+
+    @MainActor
     func testRedirectReturningDefaultHandlingConsultsTheNavigationDelegate() async throws {
         let server = try WebsiteDataTestServer()
         let finalURL = try await server.start()
