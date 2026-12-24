@@ -1437,6 +1437,53 @@ final class WebContentBlockerTests: XCTestCase {
         XCTAssertEqual(WebContentBlockerDebug.diagnostics.cacheHitIdentifiers, [firstIdentifier])
     }
 
+    /// A UTF-8 byte order mark is stripped during decoding and must not change the cache key.
+    @MainActor
+    func testIOSRuleListCacheUsesDecodedUTF8Content() async throws {
+        let directory = contentBlockerTestDirectory()
+        let file = contentBlockerFixtureDirectory(from: directory).appendingPathComponent("rules.json")
+        WebContentBlockerDebug.setBaseDirectoryOverride(contentBlockerStoreDirectory(from: directory))
+        defer {
+            WebContentBlockerDebug.setBaseDirectoryOverride(nil)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let rules = validContentBlockerRules()
+        try writeContentBlockerRuleFile(at: file, contents: rules)
+        let configuration = WebContentBlockerConfiguration(iOSRuleListPaths: [file.path])
+        WebContentBlockerDebug.resetDiagnostics()
+        let first = WebEngineConfiguration(contentBlockers: configuration)
+        let firstErrors = await first.iOSPrepareContentBlockers()
+        XCTAssertTrue(firstErrors.isEmpty)
+        let identifier = try XCTUnwrap(WebContentBlockerDebug.diagnostics.compiledIdentifiers.first)
+
+        try writeContentBlockerRuleFile(at: file, contents: "\u{FEFF}" + rules)
+        WebContentBlockerDebug.resetDiagnostics()
+        let second = WebEngineConfiguration(contentBlockers: configuration)
+        let secondErrors = await second.iOSPrepareContentBlockers()
+        XCTAssertTrue(secondErrors.isEmpty)
+        XCTAssertEqual(WebContentBlockerDebug.diagnostics.cacheHitIdentifiers, [identifier])
+    }
+
+    /// Foundation accepts UTF-16 JSON, but rule files must still pass the UTF-8 check before augmentation.
+    @MainActor
+    func testIOSWhitelistDoesNotBypassRuleFileEncodingCheck() async throws {
+        let directory = contentBlockerTestDirectory()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("rules.json")
+        WebContentBlockerDebug.setBaseDirectoryOverride(contentBlockerStoreDirectory(from: directory))
+        defer {
+            WebContentBlockerDebug.setBaseDirectoryOverride(nil)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        try validContentBlockerRules().write(to: file, atomically: true, encoding: .utf16)
+        let config = WebEngineConfiguration(contentBlockers: WebContentBlockerConfiguration(
+            iOSRuleListPaths: [file.path], whitelistedDomains: ["example.com"]
+        ))
+        let errors = await config.iOSPrepareContentBlockers()
+        XCTAssertEqual(errors, [.fileEncodingFailed(path: file.path)])
+    }
+
     // Verifies apps can prewarm iOS rule-list compilation without constructing WebKit controller objects.
     @MainActor
     func testIOSContentBlockersCanBePreparedWithoutWebViewConfiguration() async throws {
